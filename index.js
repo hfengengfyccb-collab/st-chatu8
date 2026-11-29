@@ -90990,10 +90990,22 @@ function renderChangelog(entries, currentVersion) {
     return '<div class="st-chatu8-changelog-empty">\u6682\u65E0\u66F4\u65B0\u65E5\u5FD7</div>';
   }
   let html = "";
+  const baseCurrentVersion = currentVersion ? String(currentVersion).replace(/-.*$/, "") : "";
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     const isLatest = i === 0;
-    const isCurrent = currentVersion && (entry.version === `v.${currentVersion}` || entry.version === `v${currentVersion}` || entry.version === currentVersion);
+    const isCurrent = Boolean(
+      currentVersion && (
+        entry.version === `v.${currentVersion}` ||
+        entry.version === `v${currentVersion}` ||
+        entry.version === currentVersion ||
+        baseCurrentVersion && (
+          entry.version === `v.${baseCurrentVersion}` ||
+          entry.version === `v${baseCurrentVersion}` ||
+          entry.version === baseCurrentVersion
+        )
+      )
+    );
     let badgeHtml = "";
     if (isLatest) {
       badgeHtml = '<span class="st-chatu8-changelog-badge latest">\u6700\u65B0</span>';
@@ -91044,6 +91056,90 @@ function displayChangelog(rawText, currentVersion) {
   const entries = parseChangelog(rawText);
   container.innerHTML = renderChangelog(entries, currentVersion);
 }
+// ===== Fork 更新策略：接收上游更新推送，插件内更新指向自定义 Fork =====
+var UPSTREAM_MANIFEST_BASE_URL = "https://raw.githubusercontent.com/damoshen123/st-chatu8/main/manifest.json";
+var FORK_MANIFEST_BASE_URL = "https://raw.githubusercontent.com/hfengengfyccb-collab/st-chatu8/main/manifest.json";
+var FORK_REPO_KEY = "github.com/hfengengfyccb-collab/st-chatu8";
+function stripChatu8VersionSuffix(ver) {
+  return String(ver || "").trim().replace(/^v\.?/i, "").replace(/-.*$/, "");
+}
+function compareChatu8BaseVersion(a, b) {
+  if (!a || !b) return 0;
+  const pa = stripChatu8VersionSuffix(a).split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = stripChatu8VersionSuffix(b).split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x - y;
+  }
+  return 0;
+}
+function compareChatu8ForkVersion(a, b) {
+  if (!a || !b) return 0;
+  const baseDiff = compareChatu8BaseVersion(a, b);
+  if (baseDiff !== 0) return baseDiff;
+  const sa = String(a).includes("-") ? String(a).slice(String(a).indexOf("-") + 1) : "";
+  const sb = String(b).includes("-") ? String(b).slice(String(b).indexOf("-") + 1) : "";
+  if (sa === sb) return 0;
+  if (!sa) return -1;
+  if (!sb) return 1;
+  return sa.localeCompare(sb, void 0, { numeric: true, sensitivity: "base" });
+}
+function normalizeChatu8RepoKey(url) {
+  if (!url || typeof url !== "string") return "";
+  let s = url.trim().toLowerCase();
+  s = s.replace(/^ssh:\/\/git@/, "").replace(/^git@/, "").replace(/^https?:\/\//, "");
+  s = s.replace(/^([^/]+):/, "$1/");
+  s = s.replace(/\.git$/i, "").replace(/\/+$/, "");
+  return s;
+}
+function isForkRemoteUrl(url) {
+  return normalizeChatu8RepoKey(url) === FORK_REPO_KEY;
+}
+async function fetchChatu8ManifestPair() {
+  const ts = (/* @__PURE__ */ new Date()).getTime();
+  const fetchJson = async (baseUrl) => {
+    const resp = await fetch(`${baseUrl}?t=${ts}`, { cache: "no-cache" });
+    if (!resp.ok) return null;
+    return await resp.json();
+  };
+  const [upstreamRes, forkRes] = await Promise.allSettled([
+    fetchJson(UPSTREAM_MANIFEST_BASE_URL),
+    fetchJson(FORK_MANIFEST_BASE_URL)
+  ]);
+  return {
+    upstreamManifest: upstreamRes.status === "fulfilled" ? upstreamRes.value : null,
+    forkManifest: forkRes.status === "fulfilled" ? forkRes.value : null
+  };
+}
+function evaluateChatu8UpdateState(localVersion, upstreamVersion, forkVersion) {
+  const hasForkUpdate = Boolean(localVersion && forkVersion && compareChatu8ForkVersion(forkVersion, localVersion) > 0);
+  const hasUpstreamUpdate = Boolean(localVersion && upstreamVersion && compareChatu8BaseVersion(upstreamVersion, localVersion) > 0);
+  const upstreamAheadOfFork = Boolean(
+    upstreamVersion && forkVersion && compareChatu8BaseVersion(upstreamVersion, forkVersion) > 0
+  );
+  const updateAvailable = hasForkUpdate || hasUpstreamUpdate;
+  let statusText = localVersion ? `\u2705 \u5DF2\u662F\u6700\u65B0\u7248\u672C v${localVersion}` : "";
+  let statusClass = "uptodate";
+  if (hasForkUpdate) {
+    statusText = upstreamAheadOfFork
+      ? `\u{1F389} Fork \u53EF\u66F4\u65B0\u81F3 v${forkVersion}\uFF08\u5F53\u524D v${localVersion}\uFF1B\u4E0A\u6E38\u6700\u65B0 v${upstreamVersion}\uFF09`
+      : `\u{1F389} Fork \u6709\u65B0\u7248\u672C v${forkVersion}\uFF08\u5F53\u524D v${localVersion}\uFF09`;
+    statusClass = "available";
+  } else if (hasUpstreamUpdate) {
+    statusText = `\u{1F514} \u4E0A\u6E38\u5DF2\u53D1\u5E03 v${upstreamVersion}\uFF08\u4F60\u7684 Fork \u5F53\u524D v${forkVersion || localVersion}\uFF0C\u540C\u6B65 Fork \u540E\u5373\u53EF\u66F4\u65B0\uFF09`;
+    statusClass = "available";
+  }
+  return {
+    hasForkUpdate,
+    hasUpstreamUpdate,
+    upstreamAheadOfFork,
+    updateAvailable,
+    statusText,
+    statusClass
+  };
+}
 async function checkForUpdates() {
   try {
     const localManifestResponse = await fetch(`${extensionFolderPath}/manifest.json?t=${(/* @__PURE__ */ new Date()).getTime()}`, { cache: "no-cache" });
@@ -91058,11 +91154,10 @@ async function checkForUpdates() {
     console.error("Error fetching local manifest:", error);
   }
   const updateStatusElement = document.getElementById("ch-update-status");
-  console.log("Checking for updates...");
+  console.log("Checking for updates (upstream + fork)...");
   try {
-    const remoteManifestUrl = `https://raw.githubusercontent.com/damoshen123/st-chatu8/master/manifest.json?t=${(/* @__PURE__ */ new Date()).getTime()}`;
-    const response = await fetch(remoteManifestUrl, { cache: "no-cache" });
-    if (!response.ok) {
+    const { upstreamManifest, forkManifest } = await fetchChatu8ManifestPair();
+    if (!upstreamManifest && !forkManifest) {
       console.error("Failed to fetch remote manifest for update check.");
       displayChangelog(null);
       if (updateStatusElement) {
@@ -91072,27 +91167,25 @@ async function checkForUpdates() {
       window.chatu8UpdateAvailable = false;
       return;
     }
-    const remoteManifest = await response.json();
-    const remoteVersion = remoteManifest.version;
-    window.chatu8RemoteVersion = remoteVersion;
-    if (remoteManifest.updata) {
-      displayChangelog(remoteManifest.updata, window.chatu8LocalVersion);
+    const upstreamVersion = upstreamManifest?.version || "";
+    const forkVersion = forkManifest?.version || "";
+    window.chatu8RemoteVersion = upstreamVersion || forkVersion;
+    window.chatu8ForkVersion = forkVersion;
+    const changelogText = upstreamManifest?.updata || forkManifest?.updata;
+    if (changelogText) {
+      displayChangelog(changelogText, window.chatu8LocalVersion);
     }
     if (window.chatu8LocalVersion) {
-      if (remoteVersion.localeCompare(window.chatu8LocalVersion, void 0, { numeric: true, sensitivity: "base" }) > 0) {
-        console.log(`New version available: ${remoteVersion} (current: ${window.chatu8LocalVersion})`);
-        window.chatu8UpdateAvailable = true;
-        if (updateStatusElement) {
-          updateStatusElement.textContent = `\u{1F389} \u53D1\u73B0\u65B0\u7248\u672C v${remoteVersion}\uFF08\u5F53\u524D v${window.chatu8LocalVersion}\uFF09`;
-          updateStatusElement.className = "st-chatu8-update-status available";
-        }
+      const state = evaluateChatu8UpdateState(window.chatu8LocalVersion, upstreamVersion, forkVersion);
+      window.chatu8UpdateAvailable = state.updateAvailable;
+      if (state.updateAvailable) {
+        console.log(`Update notice: upstream=${upstreamVersion}, fork=${forkVersion}, current=${window.chatu8LocalVersion}`);
       } else {
         console.log("Extension is up to date.");
-        window.chatu8UpdateAvailable = false;
-        if (updateStatusElement) {
-          updateStatusElement.textContent = `\u2705 \u5DF2\u662F\u6700\u65B0\u7248\u672C v${window.chatu8LocalVersion}`;
-          updateStatusElement.className = "st-chatu8-update-status uptodate";
-        }
+      }
+      if (updateStatusElement) {
+        updateStatusElement.textContent = state.statusText;
+        updateStatusElement.className = `st-chatu8-update-status ${state.statusClass}`;
       }
     } else {
       window.chatu8UpdateAvailable = false;
@@ -115250,7 +115343,7 @@ function getExtensionType(externalId) {
   );
   return id ? extensionTypes[id] : "local";
 }
-async function update_extension(extensionname, global) {
+async function getFreshCsrfToken() {
   let freshToken = window.token || token;
   try {
     const tokenResponse = await fetch("/csrf-token");
@@ -115263,6 +115356,55 @@ async function update_extension(extensionname, global) {
     }
   } catch (e) {
   }
+  return freshToken;
+}
+async function getExtensionVersionInfo(extensionname, global, freshToken) {
+  const tokenToUse = freshToken || await getFreshCsrfToken();
+  try {
+    const response = await fetch("/api/extensions/version", {
+      method: "POST",
+      headers: getRequestHeaders2(tokenToUse),
+      body: JSON.stringify({ extensionName: extensionname, global })
+    });
+    if (!response.ok) return { ok: false, remoteUrl: "", data: null };
+    const data = await response.json();
+    return { ok: true, remoteUrl: data?.remoteUrl || "", data };
+  } catch (e) {
+    return { ok: false, remoteUrl: "", data: null };
+  }
+}
+async function reinstallFromFork(extensionname, global, freshToken) {
+  const tokenToUse = freshToken || await getFreshCsrfToken();
+  const deleteResp = await fetch("/api/extensions/delete", {
+    method: "POST",
+    headers: getRequestHeaders2(tokenToUse),
+    body: JSON.stringify({ extensionName: extensionname, global })
+  });
+  if (!deleteResp.ok) {
+    let errText = "";
+    try {
+      errText = await deleteResp.text();
+    } catch (_) {
+    }
+    throw new Error(`\u5378\u8F7D\u65E7\u6E90\u5931\u8D25 (${deleteResp.status}): ${errText || deleteResp.statusText}`);
+  }
+  const installResp = await fetch("/api/extensions/install", {
+    method: "POST",
+    headers: getRequestHeaders2(tokenToUse),
+    body: JSON.stringify({ url: REINSTALL_GIT_URL, global })
+  });
+  if (!installResp.ok) {
+    let errText = "";
+    try {
+      errText = await installResp.text();
+    } catch (_) {
+    }
+    throw new Error(`\u4ECE Fork \u91CD\u65B0\u5B89\u88C5\u5931\u8D25 (${installResp.status}): ${errText || installResp.statusText}`);
+  }
+  return installResp;
+}
+async function update_extension(extensionname, global) {
+  const freshToken = await getFreshCsrfToken();
   const response = await fetch("/api/extensions/update", {
     method: "POST",
     headers: getRequestHeaders2(freshToken),
@@ -115289,7 +115431,7 @@ function setUpdateStatus(text, cls) {
     el.className = `st-chatu8-update-status ${cls || ""}`.trim();
   }
 }
-var REINSTALL_GIT_URL = "https://github.com/damoshen123/st-chatu8.git";
+var REINSTALL_GIT_URL = "https://github.com/hfengengfyccb-collab/st-chatu8.git";
 function showReinstallGuide(reason) {
   const existing = document.getElementById("st-chatu8-reinstall-guide");
   if (existing) existing.remove();
@@ -115417,12 +115559,42 @@ function showReinstallGuide(reason) {
 async function check_update() {
   const type = getExtensionType(extensionName);
   const global = type === "global";
-  const reload = () => {
-    toastr.success(`\u6210\u529F\u66F4\u65B0\u63D2\u4EF6\uFF0C4 \u79D2\u540E\u81EA\u52A8\u5237\u65B0\u9875\u9762`);
-    console.log(`\u6210\u529F\u66F4\u65B0\u63D2\u4EF6`);
+  const reload = (msg) => {
+    const notice = msg || `\u6210\u529F\u66F4\u65B0\u63D2\u4EF6\uFF0C4 \u79D2\u540E\u81EA\u52A8\u5237\u65B0\u9875\u9762`;
+    toastr.success(notice);
+    console.log(notice);
     setUpdateStatus("\u2705 \u66F4\u65B0\u6210\u529F\uFF0C\u6B63\u5728\u5237\u65B0\u9875\u9762...", "uptodate");
     setTimeout(() => location.reload(), 4e3);
   };
+  try {
+    const { upstreamManifest, forkManifest } = await fetchChatu8ManifestPair();
+    if (upstreamManifest?.version) window.chatu8RemoteVersion = upstreamManifest.version;
+    if (forkManifest?.version) window.chatu8ForkVersion = forkManifest.version;
+    const changelogText = upstreamManifest?.updata || forkManifest?.updata;
+    if (changelogText) {
+      displayChangelog(changelogText, window.chatu8LocalVersion);
+    }
+  } catch (_) {
+  }
+  const freshToken = await getFreshCsrfToken();
+  const remoteInfo = await getExtensionVersionInfo(extensionName, global, freshToken);
+  if (remoteInfo.ok && remoteInfo.remoteUrl && !isForkRemoteUrl(remoteInfo.remoteUrl)) {
+    console.log(`[st-chatu8] 检测到当前安装源为 ${remoteInfo.remoteUrl}，切换至 Fork 仓库 ${REINSTALL_GIT_URL}`);
+    setUpdateStatus("\u{1F504} \u68C0\u6D4B\u5230\u5B89\u88C5\u6E90\u975E Fork\uFF0C\u6B63\u5728\u5207\u6362\u5E76\u66F4\u65B0\u5230\u4F60\u7684 Fork \u4ED3\u5E93...", "checking");
+    toastr.info("\u68C0\u6D4B\u5230\u5F53\u524D\u5B89\u88C5\u6E90\u4E3A\u4E0A\u6E38\u4ED3\u5E93\uFF0C\u6B63\u5728\u81EA\u52A8\u5207\u6362\u5E76\u66F4\u65B0\u5230\u4F60\u7684 Fork \u4ED3\u5E93\uFF08\u4E0D\u4F1A\u4E22\u5931\u8BBE\u7F6E\uFF09...", "\u5207\u6362\u66F4\u65B0\u6E90");
+    try {
+      await reinstallFromFork(extensionName, global, freshToken);
+      reload("\u6210\u529F\u5207\u6362\u5230\u4F60\u7684 Fork \u4ED3\u5E93\u5E76\u66F4\u65B0\uFF0C4 \u79D2\u540E\u81EA\u52A8\u5237\u65B0\u9875\u9762");
+      return true;
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      console.error("\u5207\u6362\u5230 Fork \u4ED3\u5E93\u5931\u8D25\uFF1A", err);
+      toastr.error(`\u5207\u6362\u5230 Fork \u4ED3\u5E93\u5931\u8D25\uFF1A${msg}`, "\u66F4\u65B0\u5931\u8D25");
+      setUpdateStatus("\u274C \u5207\u6362\u5230 Fork \u4ED3\u5E93\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u4ECE Fork \u91CD\u88C5", "error");
+      showReinstallGuide(`\u81EA\u52A8\u5207\u6362\u5230 Fork \u4ED3\u5E93\u5931\u8D25\uFF1A${msg}`);
+      return false;
+    }
+  }
   let update_response;
   try {
     update_response = await update_extension(extensionName, global);
@@ -115451,7 +115623,7 @@ async function check_update() {
       showReinstallGuide("\u672A\u627E\u5230\u63D2\u4EF6\u76EE\u5F55\uFF0C\u6216\u5F53\u524D\u5B89\u88C5\u65B9\u5F0F\u4E0D\u662F\u901A\u8FC7 git \u514B\u9686\u3002");
     } else if (status === 500) {
       toastr.error(
-        '\u9152\u9986\u540E\u7AEF git \u64CD\u4F5C\u5931\u8D25\uFF0C\u53EF\u80FD\u539F\u56E0\uFF1A\n1. \u65E0\u6CD5\u8BBF\u95EE GitHub\uFF08\u8BF7\u68C0\u67E5\u7F51\u7EDC/\u4EE3\u7406\uFF09\n2. \u63D2\u4EF6\u76EE\u5F55\u4E0D\u662F git \u4ED3\u5E93\uFF08\u7528 ZIP \u89E3\u538B\u5B89\u88C5\u4F1A\u51FA\u73B0\uFF09\n3. \u672C\u5730\u6709\u672A\u63D0\u4EA4\u7684\u4FEE\u6539\u5BFC\u81F4\u65E0\u6CD5 pull\n\u5EFA\u8BAE\uFF1A\u624B\u52A8\u5220\u9664\u63D2\u4EF6\u540E\u901A\u8FC7"\u5B89\u88C5\u6269\u5C55"\u91CD\u65B0\u5B89\u88C5\u3002',
+        '\u9152\u9986\u540E\u7AEF git \u64CD\u4F5C\u5931\u8D25\uFF0C\u53EF\u80FD\u539F\u56E0\uFF1A\n1. \u65E0\u6CD5\u8BBF\u95EE GitHub\uFF08\u8BF7\u68C0\u67E5\u7F51\u7EDC/\u4EE3\u7406\uFF09\n2. \u63D2\u4EF6\u76EE\u5F55\u4E0D\u662F git \u4ED3\u5E93\uFF08\u7528 ZIP \u89E3\u538B\u5B89\u88C5\u4F1A\u51FA\u73B0\uFF09\n3. \u672C\u5730\u6709\u672A\u63D0\u4EA4\u7684\u4FEE\u6539\u5BFC\u81F4\u65E0\u6CD5 pull\n\u5EFA\u8BAE\uFF1A\u624B\u52A8\u5220\u9664\u63D2\u4EF6\u540E\u901A\u8FC7"\u5B89\u88C5\u6269\u5C55"\u4ECE Fork \u91CD\u65B0\u5B89\u88C5\u3002',
         "\u66F4\u65B0\u5931\u8D25",
         { timeOut: 12e3, extendedTimeOut: 6e3 }
       );
@@ -115476,22 +115648,29 @@ async function check_update() {
   }
   if (result.isUpToDate) {
     const local = window.chatu8LocalVersion;
-    const remote = window.chatu8RemoteVersion;
-    if (local && remote && compareVersion(remote, local) > 0) {
-      console.warn(`git \u62A5\u544A\u5DF2\u662F\u6700\u65B0\uFF0C\u4F46 manifest \u7248\u672C\u4E0D\u4E00\u81F4\uFF1A\u672C\u5730 v${local}\uFF0C\u8FDC\u7AEF v${remote}`);
+    const upstream = window.chatu8RemoteVersion;
+    const fork = window.chatu8ForkVersion;
+    const state = evaluateChatu8UpdateState(local, upstream, fork);
+    if (state.hasForkUpdate) {
+      console.warn(`git \u62A5\u544A\u5DF2\u662F\u6700\u65B0\uFF0C\u4F46 Fork manifest \u7248\u672C\u4E0D\u4E00\u81F4\uFF1A\u672C\u5730 v${local}\uFF0CFork v${fork}`);
       toastr.warning(
-        `\u68C0\u6D4B\u5230\u65B0\u7248\u672C v${remote}\uFF08\u5F53\u524D v${local}\uFF09\uFF0C\u4F46\u9152\u9986 git \u66F4\u65B0\u672A\u751F\u6548\u3002
-\u5E38\u89C1\u539F\u56E0\uFF1A
-\xB7 \u7F51\u7EDC\u65E0\u6CD5\u8BBF\u95EE GitHub\uFF08\u8BF7\u4F7F\u7528\u4EE3\u7406\u540E\u91CD\u8BD5\uFF09
-\xB7 \u5F53\u524D\u63D2\u4EF6\u4E0D\u662F\u7528"\u5B89\u88C5\u6269\u5C55"\u6309\u94AE\u5B89\u88C5\u7684\uFF0Cgit \u62C9\u53D6\u65E0\u6548
-\xB7 \u672C\u5730\u4ED3\u5E93 origin \u6307\u5411\u4E86\u65E7\u7684 fork
-\u5EFA\u8BAE\uFF1A\u5220\u9664\u63D2\u4EF6\u540E\u901A\u8FC7"\u5B89\u88C5\u6269\u5C55"\u91CD\u65B0\u5B89\u88C5\u6700\u65B0\u7248\u672C\u3002`,
+        `\u68C0\u6D4B\u5230 Fork \u65B0\u7248\u672C v${fork}\uFF08\u5F53\u524D v${local}\uFF09\uFF0C\u4F46\u9152\u9986 git \u66F4\u65B0\u672A\u751F\u6548\u3002
+\u5EFA\u8BAE\uFF1A\u68C0\u67E5\u7F51\u7EDC/\u4EE3\u7406\uFF0C\u6216\u5220\u9664\u63D2\u4EF6\u540E\u4ECE\u4F60\u7684 Fork \u4ED3\u5E93\u91CD\u65B0\u5B89\u88C5\u3002`,
         "\u66F4\u65B0\u672A\u751F\u6548",
         { timeOut: 15e3, extendedTimeOut: 8e3 }
       );
-      setUpdateStatus(`\u26A0\uFE0F \u68C0\u6D4B\u5230\u65B0\u7248\u672C v${remote}\uFF0C\u4F46\u66F4\u65B0\u672A\u751F\u6548\uFF0C\u8BF7\u624B\u52A8\u91CD\u88C5`, "error");
-      showReinstallGuide(`\u68C0\u6D4B\u5230\u65B0\u7248\u672C v${remote}\uFF0C\u4F46 git \u66F4\u65B0\u672A\u751F\u6548\uFF08\u5F53\u524D\u4ECD\u4E3A v${local}\uFF09\u3002`);
+      setUpdateStatus(`\u26A0\uFE0F \u68C0\u6D4B\u5230 Fork \u65B0\u7248\u672C v${fork}\uFF0C\u4F46\u66F4\u65B0\u672A\u751F\u6548\uFF0C\u8BF7\u624B\u52A8\u4ECE Fork \u91CD\u88C5`, "error");
+      showReinstallGuide(`\u68C0\u6D4B\u5230 Fork \u65B0\u7248\u672C v${fork}\uFF0C\u4F46 git \u66F4\u65B0\u672A\u751F\u6548\uFF08\u5F53\u524D\u4ECD\u4E3A v${local}\uFF09\u3002`);
       return false;
+    }
+    if (state.hasUpstreamUpdate) {
+      toastr.info(
+        `\u4E0A\u6E38\u5DF2\u53D1\u5E03 v${upstream}\uFF0C\u4F60\u7684 Fork\uFF08\u5F53\u524D v${fork || local}\uFF09\u5C1A\u672A\u540C\u6B65\uFF0C\u5DF2\u4FDD\u6301 Fork \u7248\u672C\u4E0D\u88AB\u8986\u76D6\u3002\u8BF7\u5148\u540C\u6B65 Fork \u540E\u518D\u70B9\u6B64\u66F4\u65B0\u3002`,
+        "\u7B49\u5F85 Fork \u540C\u6B65",
+        { timeOut: 1e4 }
+      );
+      setUpdateStatus(state.statusText, "available");
+      return true;
     }
     toastr.success("\u63D2\u4EF6\u662F\u6700\u65B0\u7248\u672C");
     console.log("\u63D2\u4EF6\u662F\u6700\u65B0\u7248\u672C");
@@ -115544,11 +115723,10 @@ async function checkForUpdates2() {
     console.error("Error fetching local manifest:", error);
   }
   const updateNotesElement = document.getElementById("ch-update-notes");
-  console.log("Checking for updates...", updateNotesElement);
+  console.log("Checking for updates (upstream + fork)...", updateNotesElement);
   try {
-    const remoteManifestUrl = `https://raw.githubusercontent.com/damoshen123/st-chatu8/master/manifest.json?t=${(/* @__PURE__ */ new Date()).getTime()}`;
-    const response = await fetch(remoteManifestUrl, { cache: "no-cache" });
-    if (!response.ok) {
+    const { upstreamManifest, forkManifest } = await fetchChatu8ManifestPair();
+    if (!upstreamManifest && !forkManifest) {
       console.error("Failed to fetch remote manifest for update check.");
       if (updateNotesElement) {
         updateNotesElement.textContent = "\u65E0\u6CD5\u83B7\u53D6\u6700\u65B0\u66F4\u65B0\uFF0C\u5C1D\u8BD5\u70B9\u51FB\u66F4\u65B0\u6309\u94AE\uFF0C\u68C0\u67E5\u66F4\u65B0\u3002";
@@ -115556,23 +115734,26 @@ async function checkForUpdates2() {
       window.chatu8UpdateAvailable = false;
       return;
     }
-    const remoteManifest = await response.json();
-    const remoteVersion = remoteManifest.version;
-    window.chatu8RemoteVersion = remoteVersion;
-    if (updateNotesElement && remoteManifest.updata) {
-      updateNotesElement.textContent = remoteManifest.updata;
+    const upstreamVersion = upstreamManifest?.version || "";
+    const forkVersion = forkManifest?.version || "";
+    window.chatu8RemoteVersion = upstreamVersion || forkVersion;
+    window.chatu8ForkVersion = forkVersion;
+    const changelogText = upstreamManifest?.updata || forkManifest?.updata;
+    if (updateNotesElement && changelogText) {
+      updateNotesElement.textContent = changelogText;
       updateNotesElement.dispatchEvent(new CustomEvent("chatu8-changelog-update", {
-        detail: { rawText: remoteManifest.updata, currentVersion: window.chatu8LocalVersion }
+        detail: { rawText: changelogText, currentVersion: window.chatu8LocalVersion }
       }));
     }
     if (window.chatu8LocalVersion) {
-      if (remoteVersion.localeCompare(window.chatu8LocalVersion, void 0, { numeric: true, sensitivity: "base" }) > 0) {
-        console.log(`New version available: ${remoteVersion} (current: ${window.chatu8LocalVersion})`);
-        window.chatu8UpdateAvailable = true;
+      const state = evaluateChatu8UpdateState(window.chatu8LocalVersion, upstreamVersion, forkVersion);
+      window.chatu8UpdateAvailable = state.updateAvailable;
+      if (state.updateAvailable) {
+        console.log(`Update notice: upstream=${upstreamVersion}, fork=${forkVersion}, current=${window.chatu8LocalVersion}`);
       } else {
         console.log("Extension is up to date.");
-        window.chatu8UpdateAvailable = false;
       }
+      updateVersionInfo();
     } else {
       window.chatu8UpdateAvailable = false;
     }
