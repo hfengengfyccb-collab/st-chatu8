@@ -1108,3 +1108,113 @@
         grid-template-columns: 1fr;
     }
 }
+
+/* ---------- 禁用状态、三级目录面包屑 & 文件夹预览卡片 ---------- */
+#st_chatu8_lm_folder_select:disabled {
+    opacity: 0.62;
+    cursor: not-allowed;
+}
+
+.st-chatu8-lm-breadcrumb {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding: 7px 10px;
+    border-radius: 10px;
+    background: var(--st-chatu8-bg-secondary, rgba(255, 255, 255, 0.05));
+    border: 1px solid var(--st-chatu8-border-color, rgba(255, 255, 255, 0.12));
+}
+
+.st-chatu8-lm-crumb-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 1px solid rgba(139, 108, 246, 0.4);
+    background: rgba(139, 108, 246, 0.16);
+    color: #cfc3ff;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.st-chatu8-lm-crumb-back:hover {
+    background: rgba(139, 108, 246, 0.28);
+}
+
+.st-chatu8-lm-crumb-path {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 0.78rem;
+    color: var(--st-chatu8-text-secondary, #9ea5b8);
+    min-width: 0;
+}
+
+.st-chatu8-lm-crumb-seg {
+    border: none;
+    background: transparent;
+    color: var(--st-chatu8-text-secondary, #b0b7ca);
+    font-size: 0.78rem;
+    padding: 2px 4px;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+.st-chatu8-lm-crumb-seg:hover {
+    color: var(--st-chatu8-text-primary, #fff);
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.st-chatu8-lm-crumb-current {
+    color: var(--st-chatu8-text-primary, #eef0f7);
+    font-weight: 600;
+}
+
+.st-chatu8-lm-crumb-sep {
+    opacity: 0.55;
+}
+
+.st-chatu8-lm-folder-card {
+    cursor: pointer;
+    border-color: rgba(139, 108, 246, 0.28);
+}
+
+.st-chatu8-lm-folder-card:hover {
+    border-color: var(--st-chatu8-accent-primary, #8b6cf6);
+}
+
+.st-chatu8-lm-folder-media {
+    background: linear-gradient(155deg, rgba(139, 108, 246, 0.14), rgba(20, 22, 32, 0.78));
+}
+
+.st-chatu8-lm-folder-placeholder {
+    color: rgba(194, 178, 255, 0.75);
+    font-size: 2.3rem;
+}
+
+.st-chatu8-lm-folder-cover-overlay {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to top, rgba(12, 14, 22, 0.62) 0%, rgba(12, 14, 22, 0.12) 60%, transparent 100%);
+    pointer-events: none;
+}
+
+.st-chatu8-lm-folder-badge {
+    background: rgba(139, 108, 246, 0.88);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.st-chatu8-lm-enter-btn {
+    background: rgba(139, 108, 246, 0.22);
+    color: #e4dcff;
+    border: 1px solid rgba(139, 108, 246, 0.45);
+}

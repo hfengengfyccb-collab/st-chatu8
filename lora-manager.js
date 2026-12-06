@@ -416,6 +416,113 @@ export function buildPreviewCacheKey(previewUrl, modified = "") {
   return `${pathPart}::${modStr}`;
 }
 
+const VIDEO_FOLDER_EXCLUDE_RE = /^minimax(?:[\s_-]*h3)?$/i;
+const VIDEO_BASE_MODEL_EXCLUDE_RE = /^minimax/i;
+
+export function normalizeFolderPath(rawPath) {
+  if (rawPath == null) return "";
+  return String(rawPath)
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/\/{2,}/g, "/")
+    .replace(/^\/+|\/+$/g, "");
+}
+
+export function isExcludedVideoFolder(folderPath) {
+  const norm = normalizeFolderPath(folderPath);
+  if (!norm) return false;
+  const firstSegment = norm.split("/")[0];
+  return VIDEO_FOLDER_EXCLUDE_RE.test(firstSegment);
+}
+
+export function isExcludedVideoItem(item) {
+  if (!item || typeof item !== "object") return false;
+  if (isExcludedVideoFolder(item.folder || "")) return true;
+  const baseModel = String(item.base_model || "").trim();
+  if (baseModel && VIDEO_BASE_MODEL_EXCLUDE_RE.test(baseModel)) return true;
+  return false;
+}
+
+export function getFolderNavigationParts(folderPath) {
+  const fullPath = normalizeFolderPath(folderPath);
+  if (!fullPath) {
+    return {
+      fullPath: "",
+      segments: [],
+      depth: 0,
+      rootFolder: "",
+      level2Folder: "",
+      parentPath: "",
+    };
+  }
+  const segments = fullPath.split("/").filter(Boolean);
+  const depth = segments.length;
+  return {
+    fullPath,
+    segments,
+    depth,
+    rootFolder: segments[0] || "",
+    level2Folder: depth >= 2 ? `${segments[0]}/${segments[1]}` : "",
+    parentPath: depth >= 2 ? segments.slice(0, -1).join("/") : "",
+  };
+}
+
+export function buildFolderHierarchy(rawFolders) {
+  const allValidFolders = new Set();
+  if (Array.isArray(rawFolders)) {
+    for (const raw of rawFolders) {
+      const norm = normalizeFolderPath(raw);
+      if (!norm || isExcludedVideoFolder(norm)) continue;
+      const parts = norm.split("/").filter(Boolean);
+      let acc = "";
+      for (let i = 0; i < parts.length; i++) {
+        acc = i === 0 ? parts[0] : `${acc}/${parts[i]}`;
+        allValidFolders.add(acc);
+      }
+    }
+  }
+
+  const childrenMapRaw = new Map();
+  for (const path of allValidFolders) {
+    const idx = path.lastIndexOf("/");
+    const parentPath = idx >= 0 ? path.slice(0, idx) : "";
+    const name = idx >= 0 ? path.slice(idx + 1) : path;
+    if (!childrenMapRaw.has(parentPath)) {
+      childrenMapRaw.set(parentPath, []);
+    }
+    childrenMapRaw.get(parentPath).push({
+      name,
+      path,
+      depth: path.split("/").length,
+    });
+  }
+
+  const sortByName = (a, b) => a.name.localeCompare(b.name, "zh-CN");
+  const topFolders = (childrenMapRaw.get("") || [])
+    .slice()
+    .sort(sortByName)
+    .map((entry) => entry.name);
+
+  const childrenByParent = new Map();
+  for (const [parentPath, entries] of childrenMapRaw.entries()) {
+    if (!parentPath) continue;
+    const enriched = entries
+      .slice()
+      .sort(sortByName)
+      .map((entry) => ({
+        ...entry,
+        hasChildren: (childrenMapRaw.get(entry.path)?.length || 0) > 0,
+      }));
+    childrenByParent.set(parentPath, enriched);
+  }
+
+  return {
+    topFolders,
+    childrenByParent,
+    allValidFolders,
+  };
+}
+
 export function normalizeBrowseState(raw) {
   const obj = raw && typeof raw === "object" ? raw : {};
   const rawPages = Number(obj.loadedPages);
@@ -426,8 +533,9 @@ export function normalizeBrowseState(raw) {
   const updatedAt = Number.isFinite(rawUpdated) && rawUpdated > 0 ? rawUpdated : 0;
   const validSorts = new Set(["name:asc", "name:desc", "date:desc", "usage:desc"]);
   const sortBy = typeof obj.sortBy === "string" && validSorts.has(obj.sortBy) ? obj.sortBy : "name:asc";
+  const folder = normalizeFolderPath(typeof obj.folder === "string" ? obj.folder : "");
   return {
-    folder: typeof obj.folder === "string" ? obj.folder : "",
+    folder: isExcludedVideoFolder(folder) ? "" : folder,
     baseModel: typeof obj.baseModel === "string" ? obj.baseModel : "",
     sortBy,
     favoritesOnly: Boolean(obj.favoritesOnly),
@@ -461,6 +569,7 @@ let uiState = {
   errorText: "",
   items: [],
   total: 0,
+  excludedCount: 0,
   page: 1,
   pageSize: 24,
   totalPages: 1,
@@ -472,6 +581,12 @@ let uiState = {
   blurNsfw: false,
   baseModels: [],
   folders: [],
+  folderHierarchy: {
+    topFolders: [],
+    childrenByParent: new Map(),
+    allValidFolders: new Set(),
+  },
+  folderCoverCache: new Map(),
   metaLoadedForUrl: "",
   activeDetailItem: null,
   drawerOpen: false,
@@ -709,26 +824,49 @@ async function fetchLmJson(path) {
 
 async function fetchLorasMetadataIfNeeded(force = false) {
   const baseUrl = getNormalizedComfyUrl();
-  if (!force && uiState.metaLoadedForUrl === baseUrl && (uiState.baseModels.length > 0 || uiState.folders.length > 0)) {
+  if (!force && uiState.metaLoadedForUrl === baseUrl && uiState.folderHierarchy.topFolders.length > 0) {
     return;
   }
-  const [foldersRes, baseModelsRes] = await Promise.allSettled([
-    fetchLmJson("/api/lm/loras/folders"),
-    fetchLmJson("/api/lm/loras/base-models"),
-  ]);
-  if (foldersRes.status === "fulfilled" && Array.isArray(foldersRes.value?.folders)) {
-    uiState.folders = foldersRes.value.folders.filter((f) => typeof f === "string");
-  }
-  if (baseModelsRes.status === "fulfilled" && Array.isArray(baseModelsRes.value?.base_models)) {
-    uiState.baseModels = baseModelsRes.value.base_models
-      .map((entry) =>
-        typeof entry === "string"
-          ? { name: entry, count: null }
-          : { name: String(entry?.name || ""), count: entry?.count ?? null }
-      )
-      .filter((entry) => entry.name);
+  const foldersRes = await fetchLmJson("/api/lm/loras/folders");
+  const rawFolders = Array.isArray(foldersRes?.folders)
+    ? foldersRes.folders.filter((f) => typeof f === "string")
+    : [];
+  const hierarchy = buildFolderHierarchy(rawFolders);
+  uiState.folderHierarchy = hierarchy;
+  uiState.folders = Array.from(hierarchy.allValidFolders);
+  uiState.baseModels = [];
+  if (force) {
+    uiState.folderCoverCache.clear();
   }
   uiState.metaLoadedForUrl = baseUrl;
+}
+
+async function fetchFolderPreviewMeta(folderPath) {
+  const normPath = normalizeFolderPath(folderPath);
+  if (!normPath) return { total: 0, coverItem: null };
+  const baseUrl = getNormalizedComfyUrl();
+  const cacheKey = `${baseUrl}::${normPath}`;
+  if (uiState.folderCoverCache.has(cacheKey)) {
+    return uiState.folderCoverCache.get(cacheKey);
+  }
+  try {
+    const params = new URLSearchParams();
+    params.set("page", "1");
+    params.set("page_size", "1");
+    params.set("folder", normPath);
+    params.set("recursive", "true");
+    params.set("sort_by", "usage:desc");
+    const data = await fetchLmJson(`/api/lm/loras/list?${params.toString()}`);
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const meta = {
+      total: Number(data?.total) || items.length,
+      coverItem: items[0] || null,
+    };
+    uiState.folderCoverCache.set(cacheKey, meta);
+    return meta;
+  } catch {
+    return { total: 0, coverItem: null };
+  }
 }
 
 async function fetchLorasPage(append = false) {
@@ -736,15 +874,15 @@ async function fetchLorasPage(append = false) {
   params.set("page", String(uiState.page));
   params.set("page_size", String(uiState.pageSize));
   params.set("sort_by", uiState.sortBy || "name:asc");
-  if (uiState.search.trim()) {
-    params.set("search", uiState.search.trim());
+  const searchStr = uiState.search.trim();
+  if (searchStr) {
+    params.set("search", searchStr);
     params.set("fuzzy_search", "true");
   }
-  if (uiState.baseModel) {
-    params.append("base_model", uiState.baseModel);
-  }
-  if (uiState.folder) {
-    params.set("folder", uiState.folder);
+  const nav = getFolderNavigationParts(uiState.folder);
+  if (nav.fullPath) {
+    params.set("folder", nav.fullPath);
+    params.set("recursive", nav.depth >= 2 && !searchStr ? "false" : "true");
   }
   if (uiState.favoritesOnly) {
     params.set("favorites_only", "true");
@@ -752,20 +890,25 @@ async function fetchLorasPage(append = false) {
 
   const data = await fetchLmJson(`/api/lm/loras/list?${params.toString()}`);
   const incoming = Array.isArray(data?.items) ? data.items : [];
-  uiState.total = Number(data?.total) || incoming.length;
-  uiState.totalPages = Math.max(1, Number(data?.total_pages) || 1);
-  if (append) {
+  const filteredIncoming = incoming.filter((item) => !isExcludedVideoItem(item));
+  const filteredOut = incoming.length - filteredIncoming.length;
+  if (!append) {
+    uiState.excludedCount = filteredOut;
+    uiState.items = filteredIncoming;
+  } else {
+    uiState.excludedCount += filteredOut;
     const existingKeys = new Set(uiState.items.map((x) => x.file_path || x.sha256 || buildLoraItemTargetName(x)));
-    for (const item of incoming) {
+    for (const item of filteredIncoming) {
       const key = item.file_path || item.sha256 || buildLoraItemTargetName(item);
       if (!existingKeys.has(key)) {
         existingKeys.add(key);
         uiState.items.push(item);
       }
     }
-  } else {
-    uiState.items = incoming;
   }
+  const rawTotal = Number(data?.total) || incoming.length;
+  uiState.total = Math.max(uiState.items.length, rawTotal - uiState.excludedCount);
+  uiState.totalPages = Math.max(1, Number(data?.total_pages) || 1);
 }
 
 // -------------------- IndexedDB 持久化预览缓存 & 浏览位置记忆 --------------------
@@ -1650,6 +1793,7 @@ function ensureLoraManagerModal() {
       </div>
 
       <div class="st-chatu8-lm-modal-body" id="st_chatu8_lm_modal_body">
+        <div class="st-chatu8-lm-breadcrumb" id="st_chatu8_lm_breadcrumb" style="display:none;"></div>
         <div class="st-chatu8-lm-grid" id="st_chatu8_lm_grid"></div>
         <div class="st-chatu8-lm-status-area" id="st_chatu8_lm_status_area"></div>
         <div class="st-chatu8-lm-load-more-wrap" id="st_chatu8_lm_load_more_wrap" style="display:none;">
@@ -1746,7 +1890,7 @@ function bindModalStaticEvents(modal) {
   });
 
   modal.querySelector("#st_chatu8_lm_folder_select").addEventListener("change", (e) => {
-    uiState.folder = e.target.value;
+    uiState.folder = normalizeFolderPath(e.target.value);
     uiState.page = 1;
     uiState.loadedPages = 1;
     saveBrowseState({ scrollTop: 0, loadedPages: 1 });
@@ -1873,39 +2017,97 @@ export function closeLoraManagerModal() {
   clearPreviewBlobCache();
 }
 
+function navigateToFolder(nextFolder) {
+  uiState.folder = normalizeFolderPath(nextFolder);
+  uiState.baseModel = "";
+  uiState.page = 1;
+  uiState.loadedPages = 1;
+  saveBrowseState({ scrollTop: 0, loadedPages: 1 });
+  renderFilterChipsAndFolders();
+  reloadModalLoras();
+}
+
+function getVisibleChildFoldersForCurrentView() {
+  const nav = getFolderNavigationParts(uiState.folder);
+  if (nav.depth < 2 || uiState.search.trim()) {
+    return [];
+  }
+  return uiState.folderHierarchy.childrenByParent.get(nav.fullPath) || [];
+}
+
+function renderBreadcrumbBar() {
+  const bar = document.getElementById("st_chatu8_lm_breadcrumb");
+  if (!bar) return;
+  const nav = getFolderNavigationParts(uiState.folder);
+  if (nav.depth < 3) {
+    bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+
+  bar.style.display = "flex";
+  bar.innerHTML = "";
+
+  const backBtn = document.createElement("button");
+  backBtn.type = "button";
+  backBtn.className = "st-chatu8-lm-crumb-back";
+  const parentName = nav.segments[nav.segments.length - 2] || "上级";
+  backBtn.innerHTML = `<i class="fa-solid fa-arrow-left"></i> 返回 ${escapeHtml(parentName)}`;
+  backBtn.addEventListener("click", () => navigateToFolder(nav.parentPath));
+  bar.appendChild(backBtn);
+
+  const pathWrap = document.createElement("div");
+  pathWrap.className = "st-chatu8-lm-crumb-path";
+  let acc = "";
+  nav.segments.forEach((seg, idx) => {
+    acc = idx === 0 ? seg : `${acc}/${seg}`;
+    const targetPath = acc;
+    if (idx > 0) {
+      const sep = document.createElement("span");
+      sep.className = "st-chatu8-lm-crumb-sep";
+      sep.textContent = "/";
+      pathWrap.appendChild(sep);
+    }
+    if (idx === nav.segments.length - 1) {
+      const cur = document.createElement("span");
+      cur.className = "st-chatu8-lm-crumb-current";
+      cur.textContent = seg;
+      pathWrap.appendChild(cur);
+    } else {
+      const segBtn = document.createElement("button");
+      segBtn.type = "button";
+      segBtn.className = "st-chatu8-lm-crumb-seg";
+      segBtn.textContent = seg;
+      segBtn.addEventListener("click", () => navigateToFolder(targetPath));
+      pathWrap.appendChild(segBtn);
+    }
+  });
+  bar.appendChild(pathWrap);
+}
+
 function renderFilterChipsAndFolders() {
   const chipsContainer = document.getElementById("st_chatu8_lm_basemodel_chips");
   const folderSelect = document.getElementById("st_chatu8_lm_folder_select");
+  const nav = getFolderNavigationParts(uiState.folder);
+
   if (chipsContainer) {
     chipsContainer.innerHTML = "";
     const allChip = document.createElement("button");
     allChip.type = "button";
-    allChip.className = `st-chatu8-lm-chip ${uiState.baseModel === "" ? "is-active" : ""}`;
-    allChip.textContent = "全部底模";
-    allChip.addEventListener("click", () => {
-      uiState.baseModel = "";
-      uiState.page = 1;
-      uiState.loadedPages = 1;
-      saveBrowseState({ scrollTop: 0, loadedPages: 1 });
-      renderFilterChipsAndFolders();
-      reloadModalLoras();
-    });
+    allChip.className = `st-chatu8-lm-chip ${nav.rootFolder === "" ? "is-active" : ""}`;
+    allChip.textContent = "全部";
+    allChip.addEventListener("click", () => navigateToFolder(""));
     chipsContainer.appendChild(allChip);
 
-    let activeChipEl = uiState.baseModel === "" ? allChip : null;
-    uiState.baseModels.forEach((bm) => {
+    let activeChipEl = nav.rootFolder === "" ? allChip : null;
+    uiState.folderHierarchy.topFolders.forEach((topName) => {
       const chip = document.createElement("button");
       chip.type = "button";
-      const isAct = uiState.baseModel === bm.name;
+      const isAct = nav.rootFolder === topName;
       chip.className = `st-chatu8-lm-chip ${isAct ? "is-active" : ""}`;
-      chip.textContent = bm.count != null ? `${bm.name} (${bm.count})` : bm.name;
+      chip.textContent = topName;
       chip.addEventListener("click", () => {
-        uiState.baseModel = uiState.baseModel === bm.name ? "" : bm.name;
-        uiState.page = 1;
-        uiState.loadedPages = 1;
-        saveBrowseState({ scrollTop: 0, loadedPages: 1 });
-        renderFilterChipsAndFolders();
-        reloadModalLoras();
+        navigateToFolder(nav.rootFolder === topName ? "" : topName);
       });
       chipsContainer.appendChild(chip);
       if (isAct) activeChipEl = chip;
@@ -1923,14 +2125,21 @@ function renderFilterChipsAndFolders() {
   }
 
   if (folderSelect) {
-    const current = uiState.folder;
-    folderSelect.innerHTML = '<option value="">全部文件夹</option>';
-    uiState.folders.forEach((f) => {
-      if (!f) return;
-      const opt = new Option(f, f);
-      folderSelect.add(opt);
-    });
-    folderSelect.value = current;
+    if (!nav.rootFolder) {
+      folderSelect.innerHTML = '<option value="">选择上方底模查看子目录</option>';
+      folderSelect.value = "";
+      folderSelect.disabled = true;
+    } else {
+      folderSelect.disabled = false;
+      folderSelect.innerHTML = "";
+      folderSelect.add(new Option(`全部 ${nav.rootFolder}`, nav.rootFolder));
+      const level2Children = uiState.folderHierarchy.childrenByParent.get(nav.rootFolder) || [];
+      level2Children.forEach((child) => {
+        const label = child.hasChildren ? `${child.name} ▸` : child.name;
+        folderSelect.add(new Option(label, child.path));
+      });
+      folderSelect.value = nav.level2Folder || nav.rootFolder;
+    }
   }
 }
 
@@ -2002,7 +2211,7 @@ function renderModalTargetBar() {
 }
 
 async function reloadModalLoras(forceMeta = false, options = {}) {
-  const targetPages = Math.min(4, Math.max(1, Number(options.targetPages) || 1));
+  const targetPages = Math.min(10, Math.max(1, Number(options.targetPages) || 1));
   const restoreScrollTop = Math.max(0, Number(options.restoreScrollTop) || 0);
 
   uiState.loading = true;
@@ -2017,15 +2226,21 @@ async function reloadModalLoras(forceMeta = false, options = {}) {
   try {
     await fetchLorasMetadataIfNeeded(forceMeta);
     let corrected = false;
-    if (uiState.folder && uiState.folders.length > 0 && !uiState.folders.includes(uiState.folder)) {
+    const allValid = uiState.folderHierarchy.allValidFolders;
+    if (uiState.folder && (isExcludedVideoFolder(uiState.folder) || (allValid.size > 0 && !allValid.has(uiState.folder)))) {
       uiState.folder = "";
       corrected = true;
     }
-    if (
-      uiState.baseModel &&
-      uiState.baseModels.length > 0 &&
-      !uiState.baseModels.some((bm) => bm.name === uiState.baseModel)
-    ) {
+    if (!uiState.folder && uiState.baseModel) {
+      // 兼容旧版持久化中的 baseModel 字段，映射到同名或前缀匹配的底模目录
+      const bmLower = uiState.baseModel.trim().toLowerCase();
+      if (!VIDEO_BASE_MODEL_EXCLUDE_RE.test(bmLower)) {
+        const matched = uiState.folderHierarchy.topFolders.find((tf) => {
+          const tl = tf.toLowerCase();
+          return tl === bmLower || bmLower.startsWith(tl);
+        });
+        if (matched) uiState.folder = matched;
+      }
       uiState.baseModel = "";
       corrected = true;
     }
@@ -2088,9 +2303,16 @@ function renderModalStatus() {
   const totalLabel = document.getElementById("st_chatu8_lm_total_label");
   const loadMoreWrap = document.getElementById("st_chatu8_lm_load_more_wrap");
   const loadMoreBtn = document.getElementById("st_chatu8_lm_load_more_btn");
+  const childFolders = getVisibleChildFoldersForCurrentView();
 
   if (totalLabel) {
-    totalLabel.textContent = `${uiState.total} 个`;
+    if (childFolders.length > 0 && uiState.total === 0) {
+      totalLabel.textContent = `${childFolders.length} 个子目录`;
+    } else if (childFolders.length > 0) {
+      totalLabel.textContent = `${childFolders.length} 目录 · ${uiState.total} 个`;
+    } else {
+      totalLabel.textContent = `${uiState.total} 个`;
+    }
   }
 
   if (statusArea) {
@@ -2106,7 +2328,7 @@ function renderModalStatus() {
           </div>
         </div>
       `;
-    } else if (uiState.items.length === 0) {
+    } else if (uiState.items.length === 0 && childFolders.length === 0) {
       statusArea.innerHTML = `<div class="st-chatu8-lm-status-msg">没有匹配的 LoRA，试试调整搜索词或筛选条件。</div>`;
     } else {
       statusArea.innerHTML = "";
@@ -2171,12 +2393,85 @@ function updateGridMountedBadges() {
   });
 }
 
+function createFolderPreviewCard(folderInfo) {
+  const card = document.createElement("div");
+  card.className = "st-chatu8-lm-card st-chatu8-lm-folder-card";
+  card.innerHTML = `
+    <div class="st-chatu8-lm-card-media st-chatu8-lm-folder-media">
+      <div class="st-chatu8-lm-card-placeholder st-chatu8-lm-folder-placeholder">
+        <i class="fa-solid fa-folder-open"></i>
+      </div>
+      <div class="st-chatu8-lm-folder-cover-overlay"></div>
+      <span class="st-chatu8-lm-base-badge st-chatu8-lm-folder-badge">
+        <i class="fa-solid fa-folder"></i> 文件夹
+      </span>
+    </div>
+    <div class="st-chatu8-lm-card-body">
+      <div class="st-chatu8-lm-card-title" title="${escapeHtml(folderInfo.name)}">${escapeHtml(folderInfo.name)}</div>
+      <div class="st-chatu8-lm-card-sub" title="${escapeHtml(folderInfo.path)}">${escapeHtml(folderInfo.path)}</div>
+      <div class="st-chatu8-lm-card-footer">
+        <span class="st-chatu8-lm-card-meta st-chatu8-lm-folder-count">...</span>
+        <button type="button" class="st-chatu8-lm-send-btn st-chatu8-lm-enter-btn">
+          <i class="fa-solid fa-folder-open"></i> 进入
+        </button>
+      </div>
+    </div>
+  `;
+
+  const openFolder = (e) => {
+    if (e) e.stopPropagation();
+    navigateToFolder(folderInfo.path);
+  };
+  card.addEventListener("click", openFolder);
+
+  // 异步拉取子目录首条封面与数量
+  fetchFolderPreviewMeta(folderInfo.path).then((meta) => {
+    if (!card.isConnected) return;
+    const countEl = card.querySelector(".st-chatu8-lm-folder-count");
+    if (countEl) {
+      countEl.textContent = meta.total > 0 ? `${meta.total} 个` : "目录";
+    }
+    const coverItem = meta.coverItem;
+    if (coverItem && coverItem.preview_url) {
+      const mediaBox = card.querySelector(".st-chatu8-lm-folder-media");
+      const placeholderEl = card.querySelector(".st-chatu8-lm-folder-placeholder");
+      if (mediaBox && placeholderEl) {
+        const isNsfw = Number(coverItem.preview_nsfw_level || 0) > 2;
+        if (uiState.blurNsfw && isNsfw) {
+          mediaBox.classList.add("is-nsfw-blur");
+        }
+        const isVid = isVideoPreviewUrl(coverItem.preview_url);
+        const mediaEl = isVid
+          ? createVideoPreviewElement("st-chatu8-lm-card-video", folderInfo.name, false)
+          : document.createElement("img");
+        if (!isVid) {
+          mediaEl.className = "st-chatu8-lm-card-img";
+          mediaEl.loading = "lazy";
+          mediaEl.alt = folderInfo.name;
+        }
+        placeholderEl.replaceWith(mediaEl);
+        hydratePreviewMedia(mediaEl, coverItem, {
+          className: "st-chatu8-lm-card-video",
+          isDetail: false,
+        });
+      }
+    }
+  });
+
+  return card;
+}
+
 function renderLoraGrid(startIndex = 0) {
   const grid = document.getElementById("st_chatu8_lm_grid");
   if (!grid) return;
   const fromIdx = Math.max(0, Number(startIndex) || 0);
   if (fromIdx === 0) {
     grid.innerHTML = "";
+    renderBreadcrumbBar();
+    const childFolders = getVisibleChildFoldersForCurrentView();
+    childFolders.forEach((folderInfo) => {
+      grid.appendChild(createFolderPreviewCard(folderInfo));
+    });
   }
 
   const mountedSet = getCurrentTargetMountedSet();
