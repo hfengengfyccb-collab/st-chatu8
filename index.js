@@ -259,6 +259,11 @@ import { extension_settings as extension_settings118 } from "../../../extensions
 import { eventSource as eventSource47, event_types as event_types7 } from "../../../../script.js";
 import { extension_settings as extension_settings117 } from "../../../extensions.js";
 import { eventSource as eventSource46 } from "../../../../script.js";
+import {
+  initLoraManagerUI,
+  refreshLoraManagerPanel,
+  routePromptLorasToWorkflow
+} from "./lora-manager.js";
 
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -2687,6 +2692,8 @@ var init_config = __esm({
       inpaint_denoise: "0.75",
       // 新版weilin节点的lora报错修复
       weilin_lora_fix: "false",
+      lm_auto_append_trigger_words: true,
+      lm_target_node_map: {},
       inpaint_brush_size: 30,
       inpaint_positive_prompt: "",
       // 局部重绘正面提示词
@@ -47821,6 +47828,7 @@ function worker_change() {
   saveSettingsDebounced29();
   worker.value = settings3["workers"][settings3["workerid"]];
   $(worker).trigger("input");
+  refreshLoraManagerPanel();
 }
 function worker_new() {
   const settings3 = extension_settings49[extensionName];
@@ -49394,7 +49402,29 @@ async function generateComfyUIImage({ prompt: link, width: Xwidth, height: Xheig
     extension_settings50[extensionName].AQT_comfyui,
     insertions
   );
-  prompt2 = replaceLoraTags(prompt2);
+  const isInpaintWorkflow = change.includes("{ComfyUI\u5C40\u90E8\u91CD\u7ED8}") || change.includes("{\u5C40\u90E8\u91CD\u7ED8}");
+  let workflowToUse = isInpaintWorkflow ? extension_settings50[extensionName].editWorker : extension_settings50[extensionName].worker;
+  const activeWorkflowKey = isInpaintWorkflow ? extension_settings50[extensionName].editWorkerid : extension_settings50[extensionName].workerid;
+  let processedWorkflowObj = null;
+  try {
+    const workflowObj = JSON.parse(workflowToUse);
+    const skippedCount = Object.values(workflowObj).filter((n) => n && n._skip).length;
+    if (skippedCount > 0) {
+      addLog(`\u68C0\u6D4B\u5230 ${skippedCount} \u4E2A\u8DF3\u8FC7\u7684\u8282\u70B9\uFF0C\u6B63\u5728\u5904\u7406\u8FDE\u63A5\u91CD\u6620\u5C04...`);
+      const { getComfyuiCache: getComfyuiCache2 } = await Promise.resolve().then(() => (init_configDatabase(), configDatabase_exports));
+      const objectInfo = await getComfyuiCache2("objectinfo") || {};
+      processedWorkflowObj = processSkippedNodes(workflowObj, objectInfo);
+      addLog(`\u8DF3\u8FC7\u8282\u70B9\u5904\u7406\u5B8C\u6210\uFF0C\u5DF2\u91CD\u6620\u5C04\u8FDE\u63A5${Object.keys(objectInfo).length > 0 ? "\uFF08\u542B\u7C7B\u578B\u5339\u914D\uFF09" : ""}`);
+    } else {
+      processedWorkflowObj = workflowObj;
+    }
+  } catch (e) {
+    throw new Error(`ComfyUI \u5DE5\u4F5C\u6D41 JSON \u65E0\u6548: ${e.message}`);
+  }
+  const preferredLmNodeId = extension_settings50[extensionName]?.lm_target_node_map?.[activeWorkflowKey];
+  const lmRouteRes = routePromptLorasToWorkflow(processedWorkflowObj, prompt2, {
+    targetNodeId: preferredLmNodeId
+  });
   function replaceLoraTags(input, addClipSkip = false) {
     const regex = /<lora:([^:>]+):([^>]+)>/g;
     return input.replace(regex, (match, filename, paramStr) => {
@@ -49415,19 +49445,28 @@ async function generateComfyUIImage({ prompt: link, width: Xwidth, height: Xheig
       }
     });
   }
-  if (extension_settings50[extensionName].worker.includes("WeiLin") && !extension_settings50[extensionName].worker.includes("WeiLinPromptUI")) {
-    prompt2 = replaceLoraTags(prompt2, true);
-    prompt2 = prompt2.replace(/<lora:([^:>]+)(\.safetensors)?:([^>]+)>/g, (match, filename, ext, weight) => {
-      if (!prompt2.includes(".safetensors")) {
-        return `<lora:${filename}.safetensors:${weight}> `;
-      }
-      return match;
-    });
-  }
-  if (extension_settings50[extensionName].worker.includes("WeiLinPromptUI")) {
-    prompt2 = replaceLoraTags(prompt2, true);
-    prompt2 = prompt2.replaceAll("<lora:", "<wlr:");
-    prompt2 = prompt2.replaceAll(".safetensors", "");
+  if (lmRouteRes.handled) {
+    prompt2 = lmRouteRes.cleanedPrompt;
+    workflowToUse = JSON.stringify(lmRouteRes.workflowObj);
+    const activeNames = lmRouteRes.finalLoras.filter((item) => item.active !== false).map((item) => `${item.name}:${item.strength}`);
+    addLog(`[LoraManager] \u5DF2\u8DEF\u7531\u5230\u8282\u70B9 #${lmRouteRes.targetNodeId} (${lmRouteRes.targetNodeTitle})\uFF0C\u52A8\u6001\u89E6\u53D1 ${lmRouteRes.routedLoras.length} \u4E2A\uFF0C\u6700\u7EC8\u751F\u6548 ${activeNames.length} \u4E2A: ${activeNames.join(", ") || "\u65E0"}`);
+  } else {
+    workflowToUse = JSON.stringify(processedWorkflowObj);
+    prompt2 = replaceLoraTags(prompt2);
+    if (workflowToUse.includes("WeiLin") && !workflowToUse.includes("WeiLinPromptUI")) {
+      prompt2 = replaceLoraTags(prompt2, true);
+      prompt2 = prompt2.replace(/<lora:([^:>]+)(\.safetensors)?:([^>]+)>/g, (match, filename, ext, weight) => {
+        if (!ext) {
+          return `<lora:${filename}.safetensors:${weight}> `;
+        }
+        return match;
+      });
+    }
+    if (workflowToUse.includes("WeiLinPromptUI")) {
+      prompt2 = replaceLoraTags(prompt2, true);
+      prompt2 = prompt2.replaceAll("<lora:", "<wlr:");
+      prompt2 = prompt2.replaceAll(".safetensors", "");
+    }
   }
   console.log("prompt", prompt2);
   addLog(`\u6B63\u9762\u63D0\u793A\u8BCD: ${prompt2} `);
@@ -49446,7 +49485,7 @@ async function generateComfyUIImage({ prompt: link, width: Xwidth, height: Xheig
     addLog(`[\u667A\u7ED8\u59EC] \u6DFB\u52A0\u989D\u5916\u8D1F\u9762\u63D0\u793A\u8BCD: ${trimmedExtra} `);
     console.log("[ComfyUI] \u5408\u5E76\u667A\u7ED8\u59EC\u989D\u5916\u8D1F\u9762\u63D0\u793A\u8BCD:", trimmedExtra);
   }
-  if (extension_settings50[extensionName].worker.includes("WeiLinPromptUI")) {
+  if (!lmRouteRes.handled && workflowToUse.includes("WeiLinPromptUI")) {
     negative_prompt = replaceLoraTags(negative_prompt, true);
     negative_prompt = negative_prompt.replaceAll("<lora:", "<wlr:");
   } else {
@@ -49517,26 +49556,6 @@ Scheduler: ${payload.scheduler}
     cfgScale: payload.cfg_scale
   });
   const clientId = "533ef3a3-39c0-4e39-9ced-37d290f371f8";
-  let workflowToUse = extension_settings50[extensionName].worker;
-  if (change.includes("{ComfyUI\u5C40\u90E8\u91CD\u7ED8}") || change.includes("{\u5C40\u90E8\u91CD\u7ED8}")) {
-    workflowToUse = extension_settings50[extensionName].editWorker;
-  }
-  try {
-    const workflowObj = JSON.parse(workflowToUse);
-    const skippedCount = Object.values(workflowObj).filter((n) => n && n._skip).length;
-    if (skippedCount > 0) {
-      addLog(`\u68C0\u6D4B\u5230 ${skippedCount} \u4E2A\u8DF3\u8FC7\u7684\u8282\u70B9\uFF0C\u6B63\u5728\u5904\u7406\u8FDE\u63A5\u91CD\u6620\u5C04...`);
-      const { getComfyuiCache: getComfyuiCache2 } = await Promise.resolve().then(() => (init_configDatabase(), configDatabase_exports));
-      const objectInfo = await getComfyuiCache2("objectinfo") || {};
-      const processedWorkflow = processSkippedNodes(workflowObj, objectInfo);
-      workflowToUse = JSON.stringify(processedWorkflow);
-      addLog(`\u8DF3\u8FC7\u8282\u70B9\u5904\u7406\u5B8C\u6210\uFF0C\u5DF2\u91CD\u6620\u5C04\u8FDE\u63A5${Object.keys(objectInfo).length > 0 ? "\uFF08\u542B\u7C7B\u578B\u5339\u914D\uFF09" : ""}`);
-    } else {
-      workflowToUse = JSON.stringify(workflowObj);
-    }
-  } catch (e) {
-    throw new Error(`ComfyUI \u5DE5\u4F5C\u6D41 JSON \u65E0\u6548: ${e.message}`);
-  }
   payload = await replacepro(payload, workflowToUse);
   payload = JSON.stringify({ client_id: clientId, prompt: JSON.parse(payload) });
   addLog(`\u53D1\u9001\u5230 ComfyUI \u7684\u6700\u7EC8 payload: ${payload} `);
@@ -117510,6 +117529,7 @@ async function initUI({ check_update: check_update2 }) {
     }
     updateNovelaiOtherSiteVisibility();
     updateNovelaiModelUIState(settings2.novelaimode);
+    refreshLoraManagerPanel();
   }
   loadSettingsIntoUI();
   updateGenerationModeHandlers();
@@ -117614,6 +117634,8 @@ async function initUI({ check_update: check_update2 }) {
         refreshVideoAssetGenUI();
       } else if (tabId === "knowledgeBase") {
         refreshKnowledgeBaseSettings(targetTab);
+      } else if (tabId === "comfyui") {
+        refreshLoraManagerPanel();
       }
     }
     settings2.lastTab = tabId;
@@ -117647,6 +117669,17 @@ async function initUI({ check_update: check_update2 }) {
   initProfileControls(settingsModal);
   initApiConnectionTests(settingsModal);
   initLoraControls(settingsModal);
+  initLoraManagerUI(settingsModal, {
+    getSettings: () => extension_settings116[extensionName],
+    saveSettings: () => saveSettingsDebounced73(),
+    getComfyUrl: () => extension_settings116[extensionName]?.comfyuiUrl || "http://127.0.0.1:8188",
+    addLog,
+    showToast: (msg, type = "info") => {
+      if (typeof toastr !== "undefined" && typeof toastr[type] === "function") {
+        toastr[type](msg);
+      }
+    }
+  });
   settingsModal.find("#eidtwork").on("click", eidtwork);
   initImageUpload(settingsModal);
   initImageCache(settingsModal);
@@ -119291,7 +119324,8 @@ async function main() {
     "styles/click-trigger.css",
     "styles/ai-assistant.css",
     "styles/summary-manager.css",
-    "styles/promptTriggerEditor.css"
+    "styles/promptTriggerEditor.css",
+    "styles/lora-manager.css"
   ];
   cssFiles.forEach(loadCSS);
   const mergedSettings = { ...JSON.parse(JSON.stringify(defaultSettings)), ...extension_settings119[extensionName] };
