@@ -49,6 +49,15 @@ export function getLoraDisplayName(rawName) {
   return idx >= 0 ? norm.slice(idx + 1) : norm;
 }
 
+const LORA_SLIDER_MIN = -0.5;
+const LORA_SLIDER_MAX = 1.5;
+
+function clampLoraSliderValue(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 1;
+  return Math.max(LORA_SLIDER_MIN, Math.min(LORA_SLIDER_MAX, num));
+}
+
 function roundWeight(value, fallback = 1) {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
@@ -1536,16 +1545,16 @@ function renderNodeLorasList(containerEl, workflowObj, nodeInfo, onAfterMutate) 
       <div class="st-chatu8-lm-weight-row">
         <span class="st-chatu8-lm-weight-label">Model</span>
         <button type="button" class="st-chatu8-lm-step-btn lm-model-dec">-</button>
-        <input type="range" class="st-chatu8-lm-slider lm-model-range" min="-2" max="2" step="0.05" value="${entry.strength}">
+        <input type="range" class="st-chatu8-lm-slider lm-model-range" min="${LORA_SLIDER_MIN}" max="${LORA_SLIDER_MAX}" step="0.05" value="${clampLoraSliderValue(entry.strength)}">
         <button type="button" class="st-chatu8-lm-step-btn lm-model-inc">+</button>
-        <span class="st-chatu8-lm-weight-val lm-model-val">${entry.strength.toFixed(2)}</span>
+        <input type="number" class="st-chatu8-lm-weight-input lm-model-val" step="0.05" value="${entry.strength.toFixed(2)}" title="点击手动输入权重（支持超出 -0.5 ~ 1.5 范围）">
       </div>
       <div class="st-chatu8-lm-weight-row lm-clip-row" style="${hasSeparateClip ? "" : "display:none;"}">
         <span class="st-chatu8-lm-weight-label">CLIP</span>
         <button type="button" class="st-chatu8-lm-step-btn lm-clip-dec">-</button>
-        <input type="range" class="st-chatu8-lm-slider lm-clip-range" min="-2" max="2" step="0.05" value="${entry.clipStrength}">
+        <input type="range" class="st-chatu8-lm-slider lm-clip-range" min="${LORA_SLIDER_MIN}" max="${LORA_SLIDER_MAX}" step="0.05" value="${clampLoraSliderValue(entry.clipStrength)}">
         <button type="button" class="st-chatu8-lm-step-btn lm-clip-inc">+</button>
-        <span class="st-chatu8-lm-weight-val lm-clip-val">${entry.clipStrength.toFixed(2)}</span>
+        <input type="number" class="st-chatu8-lm-weight-input lm-clip-val" step="0.05" value="${entry.clipStrength.toFixed(2)}" title="点击手动输入 CLIP 权重（支持超出 -0.5 ~ 1.5 范围）">
       </div>
     `;
 
@@ -1588,37 +1597,77 @@ function renderNodeLorasList(containerEl, workflowObj, nodeInfo, onAfterMutate) 
     const clipRange = row.querySelector(".lm-clip-range");
     const clipValEl = row.querySelector(".lm-clip-val");
 
-    const updateModelWeight = (val, persist) => {
-      const w = roundWeight(Math.max(-2, Math.min(2, val)), 1);
+    const updateModelWeight = (val, persist, syncInputText = true) => {
+      const w = roundWeight(val, 1);
       loras[idx].strength = w;
       if (!loras[idx].expanded) {
         loras[idx].clipStrength = w;
-        clipRange.value = String(w);
-        clipValEl.textContent = w.toFixed(2);
+        clipRange.value = String(clampLoraSliderValue(w));
+        clipValEl.value = w.toFixed(2);
       }
-      modelRange.value = String(w);
-      modelValEl.textContent = w.toFixed(2);
+      modelRange.value = String(clampLoraSliderValue(w));
+      if (syncInputText) {
+        modelValEl.value = w.toFixed(2);
+      }
       if (persist) commit(loras, false);
     };
 
-    const updateClipWeight = (val, persist) => {
-      const w = roundWeight(Math.max(-2, Math.min(2, val)), 1);
+    const updateClipWeight = (val, persist, syncInputText = true) => {
+      const w = roundWeight(val, 1);
       loras[idx].clipStrength = w;
       loras[idx].expanded = true;
-      clipRange.value = String(w);
-      clipValEl.textContent = w.toFixed(2);
+      clipRange.value = String(clampLoraSliderValue(w));
+      if (syncInputText) {
+        clipValEl.value = w.toFixed(2);
+      }
       if (persist) commit(loras, false);
     };
 
-    modelRange.addEventListener("input", (e) => updateModelWeight(Number(e.target.value), false));
-    modelRange.addEventListener("change", (e) => updateModelWeight(Number(e.target.value), true));
-    row.querySelector(".lm-model-dec").addEventListener("click", () => updateModelWeight(loras[idx].strength - 0.05, true));
-    row.querySelector(".lm-model-inc").addEventListener("click", () => updateModelWeight(loras[idx].strength + 0.05, true));
+    modelRange.addEventListener("input", (e) => updateModelWeight(Number(e.target.value), false, true));
+    modelRange.addEventListener("change", (e) => updateModelWeight(Number(e.target.value), true, true));
+    modelValEl.addEventListener("focus", () => modelValEl.select());
+    modelValEl.addEventListener("input", () => {
+      const raw = modelValEl.value.trim();
+      if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+      const num = Number(raw);
+      if (Number.isFinite(num)) updateModelWeight(num, false, false);
+    });
+    modelValEl.addEventListener("change", () => {
+      const num = Number(modelValEl.value);
+      if (!Number.isFinite(num)) {
+        modelValEl.value = loras[idx].strength.toFixed(2);
+        return;
+      }
+      updateModelWeight(num, true, true);
+    });
+    modelValEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") modelValEl.blur();
+    });
+    row.querySelector(".lm-model-dec").addEventListener("click", () => updateModelWeight(loras[idx].strength - 0.05, true, true));
+    row.querySelector(".lm-model-inc").addEventListener("click", () => updateModelWeight(loras[idx].strength + 0.05, true, true));
 
-    clipRange.addEventListener("input", (e) => updateClipWeight(Number(e.target.value), false));
-    clipRange.addEventListener("change", (e) => updateClipWeight(Number(e.target.value), true));
-    row.querySelector(".lm-clip-dec").addEventListener("click", () => updateClipWeight(loras[idx].clipStrength - 0.05, true));
-    row.querySelector(".lm-clip-inc").addEventListener("click", () => updateClipWeight(loras[idx].clipStrength + 0.05, true));
+    clipRange.addEventListener("input", (e) => updateClipWeight(Number(e.target.value), false, true));
+    clipRange.addEventListener("change", (e) => updateClipWeight(Number(e.target.value), true, true));
+    clipValEl.addEventListener("focus", () => clipValEl.select());
+    clipValEl.addEventListener("input", () => {
+      const raw = clipValEl.value.trim();
+      if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+      const num = Number(raw);
+      if (Number.isFinite(num)) updateClipWeight(num, false, false);
+    });
+    clipValEl.addEventListener("change", () => {
+      const num = Number(clipValEl.value);
+      if (!Number.isFinite(num)) {
+        clipValEl.value = loras[idx].clipStrength.toFixed(2);
+        return;
+      }
+      updateClipWeight(num, true, true);
+    });
+    clipValEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") clipValEl.blur();
+    });
+    row.querySelector(".lm-clip-dec").addEventListener("click", () => updateClipWeight(loras[idx].clipStrength - 0.05, true, true));
+    row.querySelector(".lm-clip-inc").addEventListener("click", () => updateClipWeight(loras[idx].clipStrength + 0.05, true, true));
 
     row.querySelector(".lm-entry-up").addEventListener("click", () => {
       if (idx <= 0) return;
@@ -2756,9 +2805,9 @@ function openDetailSheet(item) {
         <div class="st-chatu8-lm-weight-row">
           <span class="st-chatu8-lm-weight-label">Model</span>
           <button type="button" class="st-chatu8-lm-step-btn" id="lm_sheet_m_dec">-</button>
-          <input type="range" class="st-chatu8-lm-slider" id="lm_sheet_m_range" min="-2" max="2" step="0.05" value="${strength}">
+          <input type="range" class="st-chatu8-lm-slider" id="lm_sheet_m_range" min="${LORA_SLIDER_MIN}" max="${LORA_SLIDER_MAX}" step="0.05" value="${clampLoraSliderValue(strength)}">
           <button type="button" class="st-chatu8-lm-step-btn" id="lm_sheet_m_inc">+</button>
-          <span class="st-chatu8-lm-weight-val" id="lm_sheet_m_val">${strength.toFixed(2)}</span>
+          <input type="number" class="st-chatu8-lm-weight-input" id="lm_sheet_m_val" step="0.05" value="${strength.toFixed(2)}" title="点击手动输入权重（支持超出 -0.5 ~ 1.5 范围）">
         </div>
 
         <label class="st-chatu8-lm-checkbox-label" style="margin-top:8px;">
@@ -2769,9 +2818,9 @@ function openDetailSheet(item) {
         <div class="st-chatu8-lm-weight-row" id="lm_sheet_clip_row" style="margin-top:6px; ${separateClip ? "" : "display:none;"}">
           <span class="st-chatu8-lm-weight-label">CLIP</span>
           <button type="button" class="st-chatu8-lm-step-btn" id="lm_sheet_c_dec">-</button>
-          <input type="range" class="st-chatu8-lm-slider" id="lm_sheet_c_range" min="-2" max="2" step="0.05" value="${clipStrength}">
+          <input type="range" class="st-chatu8-lm-slider" id="lm_sheet_c_range" min="${LORA_SLIDER_MIN}" max="${LORA_SLIDER_MAX}" step="0.05" value="${clampLoraSliderValue(clipStrength)}">
           <button type="button" class="st-chatu8-lm-step-btn" id="lm_sheet_c_inc">+</button>
-          <span class="st-chatu8-lm-weight-val" id="lm_sheet_c_val">${clipStrength.toFixed(2)}</span>
+          <input type="number" class="st-chatu8-lm-weight-input" id="lm_sheet_c_val" step="0.05" value="${clipStrength.toFixed(2)}" title="点击手动输入 CLIP 权重（支持超出 -0.5 ~ 1.5 范围）">
         </div>
 
         <label class="st-chatu8-lm-checkbox-label" style="margin-top:10px;">
@@ -2835,11 +2884,11 @@ function openDetailSheet(item) {
   const sepClipChk = box.querySelector("#lm_sheet_sep_clip");
   const clipRow = box.querySelector("#lm_sheet_clip_row");
 
-  const syncWeights = () => {
-    mRange.value = String(strength);
-    mVal.textContent = strength.toFixed(2);
-    cRange.value = String(clipStrength);
-    cVal.textContent = clipStrength.toFixed(2);
+  const syncWeights = (opts = {}) => {
+    mRange.value = String(clampLoraSliderValue(strength));
+    if (opts.syncModelInput !== false) mVal.value = strength.toFixed(2);
+    cRange.value = String(clampLoraSliderValue(clipStrength));
+    if (opts.syncClipInput !== false) cVal.value = clipStrength.toFixed(2);
   };
 
   mRange.addEventListener("input", (e) => {
@@ -2847,13 +2896,34 @@ function openDetailSheet(item) {
     if (!separateClip) clipStrength = strength;
     syncWeights();
   });
+  mVal.addEventListener("focus", () => mVal.select());
+  mVal.addEventListener("input", () => {
+    const raw = mVal.value.trim();
+    if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return;
+    strength = roundWeight(num, 1);
+    if (!separateClip) clipStrength = strength;
+    syncWeights({ syncModelInput: false });
+  });
+  mVal.addEventListener("change", () => {
+    const num = Number(mVal.value);
+    if (Number.isFinite(num)) {
+      strength = roundWeight(num, 1);
+      if (!separateClip) clipStrength = strength;
+    }
+    syncWeights();
+  });
+  mVal.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") mVal.blur();
+  });
   box.querySelector("#lm_sheet_m_dec").addEventListener("click", () => {
-    strength = roundWeight(Math.max(-2, strength - 0.05), 1);
+    strength = roundWeight(strength - 0.05, 1);
     if (!separateClip) clipStrength = strength;
     syncWeights();
   });
   box.querySelector("#lm_sheet_m_inc").addEventListener("click", () => {
-    strength = roundWeight(Math.min(2, strength + 0.05), 1);
+    strength = roundWeight(strength + 0.05, 1);
     if (!separateClip) clipStrength = strength;
     syncWeights();
   });
@@ -2870,12 +2940,31 @@ function openDetailSheet(item) {
     clipStrength = roundWeight(e.target.value, 1);
     syncWeights();
   });
+  cVal.addEventListener("focus", () => cVal.select());
+  cVal.addEventListener("input", () => {
+    const raw = cVal.value.trim();
+    if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return;
+    clipStrength = roundWeight(num, 1);
+    syncWeights({ syncClipInput: false });
+  });
+  cVal.addEventListener("change", () => {
+    const num = Number(cVal.value);
+    if (Number.isFinite(num)) {
+      clipStrength = roundWeight(num, 1);
+    }
+    syncWeights();
+  });
+  cVal.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") cVal.blur();
+  });
   box.querySelector("#lm_sheet_c_dec").addEventListener("click", () => {
-    clipStrength = roundWeight(Math.max(-2, clipStrength - 0.05), 1);
+    clipStrength = roundWeight(clipStrength - 0.05, 1);
     syncWeights();
   });
   box.querySelector("#lm_sheet_c_inc").addEventListener("click", () => {
-    clipStrength = roundWeight(Math.min(2, clipStrength + 0.05), 1);
+    clipStrength = roundWeight(clipStrength + 0.05, 1);
     syncWeights();
   });
 

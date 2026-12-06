@@ -339,6 +339,34 @@
     flex-shrink: 0;
 }
 
+.st-chatu8-lm-weight-input {
+    width: 58px;
+    height: 28px;
+    padding: 0 5px;
+    border-radius: 6px;
+    border: 1px solid var(--st-chatu8-border-color, rgba(255, 255, 255, 0.16));
+    background: var(--st-chatu8-bg-primary, rgba(0, 0, 0, 0.24));
+    color: var(--st-chatu8-text-primary, inherit);
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.83rem;
+    font-weight: 600;
+    flex-shrink: 0;
+    box-sizing: border-box;
+    -moz-appearance: textfield;
+}
+
+.st-chatu8-lm-weight-input::-webkit-outer-spin-button,
+.st-chatu8-lm-weight-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+.st-chatu8-lm-weight-input:focus {
+    outline: none;
+    border-color: var(--st-chatu8-accent-primary, #4f8ef7);
+}
+
 /* ---------- 手机端适配 LoRA 管理器全屏弹窗 ---------- */
 .st-chatu8-lm-modal-backdrop {
     position: fixed;

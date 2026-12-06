@@ -315,10 +315,17 @@ export function computeSliderBounds(inputName, schema = {}, currentValue) {
     };
   }
 
+  if (lower === "strength_model" || lower === "strength_clip") {
+    return {
+      min: -0.5,
+      max: 1.5,
+      step: 0.05,
+      lockRange: true,
+    };
+  }
+
   if (
     lower === "strength" ||
-    lower === "strength_model" ||
-    lower === "strength_clip" ||
     lower === "weight" ||
     lower === "image_strength"
   ) {
@@ -1131,7 +1138,11 @@ function createSliderNumberField(nodeId, inputName, classType, customLabel = nul
   range.min = String(bounds.min);
   range.max = String(bounds.max);
   range.step = String(bounds.step);
-  range.value = String(numericVal);
+  range.value = String(
+    bounds.lockRange
+      ? Math.max(bounds.min, Math.min(bounds.max, numericVal))
+      : numericVal
+  );
   formatSliderRangeFill(range);
 
   const numBox = document.createElement("input");
@@ -1146,9 +1157,13 @@ function createSliderNumberField(nodeId, inputName, classType, customLabel = nul
     if (!Number.isFinite(parsed)) return;
     const finalNum = isInt ? Math.round(parsed) : Math.round(parsed * 10000) / 10000;
     writeNodeInputValue(nodeId, inputName, finalNum, mapping);
-    if (finalNum > Number(range.max)) range.max = String(finalNum);
-    if (finalNum < Number(range.min)) range.min = String(finalNum);
-    range.value = String(finalNum);
+    if (bounds.lockRange) {
+      range.value = String(Math.max(bounds.min, Math.min(bounds.max, finalNum)));
+    } else {
+      if (finalNum > Number(range.max)) range.max = String(finalNum);
+      if (finalNum < Number(range.min)) range.min = String(finalNum);
+      range.value = String(finalNum);
+    }
     formatSliderRangeFill(range);
     updateSectionSummaryOnly(getNodeCategory(nodeId));
     updateModalFooterState();
@@ -2002,13 +2017,17 @@ function renderLoraBody(container, nodes, analysis) {
           }
 
           const curVal = Number(entry[weightKey] ?? entry.strength ?? 1);
+          const LORA_MIN = -0.5;
+          const LORA_MAX = 1.5;
+          const clampSlider = (v) => Math.max(LORA_MIN, Math.min(LORA_MAX, v));
+
           const range = document.createElement("input");
           range.type = "range";
           range.className = "st-chatu8-wfui-range";
-          range.min = String(Math.min(-2, curVal));
-          range.max = String(Math.max(2, curVal));
+          range.min = String(LORA_MIN);
+          range.max = String(LORA_MAX);
           range.step = "0.05";
-          range.value = String(curVal);
+          range.value = String(clampSlider(curVal));
           formatSliderRangeFill(range);
 
           const numBox = document.createElement("input");
@@ -2016,6 +2035,7 @@ function renderLoraBody(container, nodes, analysis) {
           numBox.className = "st-chatu8-wfui-num-input";
           numBox.step = "0.05";
           numBox.value = String(curVal);
+          numBox.title = "点击手动输入权重（支持超出 -0.5 ~ 1.5 范围）";
 
           const applyWeight = (val) => {
             if (!Number.isFinite(val)) return;
@@ -2025,9 +2045,7 @@ function renderLoraBody(container, nodes, analysis) {
               entries[idx].clipStrength = rounded;
             }
             writeNodeLoras(activeLmNode.rawNode, entries);
-            if (rounded > Number(range.max)) range.max = String(rounded);
-            if (rounded < Number(range.min)) range.min = String(rounded);
-            range.value = String(rounded);
+            range.value = String(clampSlider(rounded));
             formatSliderRangeFill(range);
             updateModalFooterState();
           };
