@@ -642,7 +642,8 @@
     cursor: pointer;
 }
 
-.st-chatu8-lm-card-img {
+.st-chatu8-lm-card-img,
+.st-chatu8-lm-card-video {
     width: 100%;
     height: 100%;
     object-fit: cover;
@@ -650,9 +651,25 @@
     transition: filter 0.2s ease;
 }
 
-.st-chatu8-lm-card-media.is-nsfw-blur .st-chatu8-lm-card-img {
+.st-chatu8-lm-card-media.is-nsfw-blur .st-chatu8-lm-card-img,
+.st-chatu8-lm-card-media.is-nsfw-blur .st-chatu8-lm-card-video {
     filter: blur(18px) brightness(0.75);
     transform: scale(1.08);
+}
+
+.st-chatu8-lm-video-flag {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    padding: 2px 6px;
+    border-radius: 6px;
+    font-size: 0.68rem;
+    background: rgba(15, 18, 25, 0.78);
+    color: #f3f5f8;
+    backdrop-filter: blur(4px);
+    display: inline-flex;
+    align-items: center;
+    pointer-events: none;
 }
 
 .st-chatu8-lm-card-placeholder {
@@ -890,7 +907,8 @@
     flex-shrink: 0;
 }
 
-.st-chatu8-lm-detail-img {
+.st-chatu8-lm-detail-img,
+.st-chatu8-lm-detail-video {
     width: 100%;
     height: 100%;
     object-fit: cover;

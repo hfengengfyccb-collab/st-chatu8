@@ -264,6 +264,11 @@ import {
   refreshLoraManagerPanel,
   routePromptLorasToWorkflow
 } from "./lora-manager.js";
+import {
+  initWorkflowWebUI,
+  openWorkflowWebUI,
+  resolveNegativeOneSeedsInWorkflow
+} from "./workflow-webui.js";
 
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -2694,6 +2699,7 @@ var init_config = __esm({
       weilin_lora_fix: "false",
       lm_auto_append_trigger_words: true,
       lm_target_node_map: {},
+      lm_browse_state: null,
       inpaint_brush_size: 30,
       inpaint_positive_prompt: "",
       // 局部重绘正面提示词
@@ -49044,6 +49050,7 @@ async function editWorker_import() {
 }
 function initWorkerControls(settingsModal) {
   settingsModal.find("#eidtwork").on("click", eidtwork);
+  settingsModal.find("#webui_visualize_workflow").on("click", openWorkflowWebUI);
   settingsModal.find("#visualize_workflow").on("click", visualizeWorkflow);
   settingsModal.find("#workerid").on("change", worker_change);
   settingsModal.find("#worker_new").on("click", worker_new);
@@ -49557,7 +49564,9 @@ Scheduler: ${payload.scheduler}
   });
   const clientId = "533ef3a3-39c0-4e39-9ced-37d290f371f8";
   payload = await replacepro(payload, workflowToUse);
-  payload = JSON.stringify({ client_id: clientId, prompt: JSON.parse(payload) });
+  const parsedPrompt = JSON.parse(payload);
+  resolveNegativeOneSeedsInWorkflow(parsedPrompt, generateRandomSeed);
+  payload = JSON.stringify({ client_id: clientId, prompt: parsedPrompt });
   addLog(`\u53D1\u9001\u5230 ComfyUI \u7684\u6700\u7EC8 payload: ${payload} `);
   try {
     if (!taskQueue.isTaskInQueue(taskId)) {
@@ -94836,6 +94845,7 @@ function displayChangelog(rawText, currentVersion) {
 var UPSTREAM_MANIFEST_BASE_URL = "https://raw.githubusercontent.com/damoshen123/st-chatu8/main/manifest.json";
 var FORK_MANIFEST_BASE_URL = "https://raw.githubusercontent.com/hfengengfyccb-collab/st-chatu8/main/manifest.json";
 var FORK_REPO_KEY = "github.com/hfengengfyccb-collab/st-chatu8";
+var FORK_LATEST_COMMIT_API_URL = "https://api.github.com/repos/hfengengfyccb-collab/st-chatu8/commits/main";
 function stripChatu8VersionSuffix(ver) {
   return String(ver || "").trim().replace(/^v\.?/i, "").replace(/-.*$/, "");
 }
@@ -94889,31 +94899,131 @@ async function fetchChatu8ManifestPair() {
     forkManifest: forkRes.status === "fulfilled" ? forkRes.value : null
   };
 }
-function evaluateChatu8UpdateState(localVersion, upstreamVersion, forkVersion) {
-  const hasForkUpdate = Boolean(localVersion && forkVersion && compareChatu8ForkVersion(forkVersion, localVersion) > 0);
+async function fetchForkLatestCommit() {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 5e3) : null;
+  try {
+    const resp = await fetch(`${FORK_LATEST_COMMIT_API_URL}?t=${(/* @__PURE__ */ new Date()).getTime()}`, {
+      cache: "no-cache",
+      headers: { Accept: "application/vnd.github+json" },
+      signal: controller ? controller.signal : void 0
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const sha = typeof data?.sha === "string" ? data.sha.trim() : "";
+    if (!sha) return null;
+    const rawMsg = typeof data?.commit?.message === "string" ? data.commit.message : "";
+    const firstLine = rawMsg.split(/\r?\n/)[0].trim();
+    const date = data?.commit?.committer?.date || data?.commit?.author?.date || "";
+    return {
+      sha,
+      shortSha: sha.slice(0, 7),
+      message: firstLine,
+      date
+    };
+  } catch (_) {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function fetchLocalForkGitStatus() {
+  try {
+    if (typeof getExtensionType !== "function" || typeof getExtensionVersionInfo !== "function") {
+      return { ok: false, remoteUrl: "", isForkRemote: false, isUpToDate: void 0, currentCommitHash: "", latestCommitHash: "" };
+    }
+    const type = getExtensionType(extensionName);
+    const global = type === "global";
+    const info = await getExtensionVersionInfo(extensionName, global);
+    if (!info || !info.ok) {
+      return { ok: false, remoteUrl: "", isForkRemote: false, isUpToDate: void 0, currentCommitHash: "", latestCommitHash: "" };
+    }
+    const data = info.data || {};
+    const remoteUrl = info.remoteUrl || data.remoteUrl || "";
+    return {
+      ok: true,
+      remoteUrl,
+      isForkRemote: isForkRemoteUrl(remoteUrl),
+      isUpToDate: data.isUpToDate,
+      currentCommitHash: typeof data.currentCommitHash === "string" ? data.currentCommitHash : "",
+      latestCommitHash: typeof data.latestCommitHash === "string" ? data.latestCommitHash : ""
+    };
+  } catch (_) {
+    return { ok: false, remoteUrl: "", isForkRemote: false, isUpToDate: void 0, currentCommitHash: "", latestCommitHash: "" };
+  }
+}
+async function fetchChatu8UpdateSnapshot() {
+  const [pairRes, gitRes, commitRes] = await Promise.allSettled([
+    fetchChatu8ManifestPair(),
+    fetchLocalForkGitStatus(),
+    fetchForkLatestCommit()
+  ]);
+  const pair = pairRes.status === "fulfilled" && pairRes.value ? pairRes.value : { upstreamManifest: null, forkManifest: null };
+  const gitStatus = gitRes.status === "fulfilled" && gitRes.value ? gitRes.value : { ok: false, remoteUrl: "", isForkRemote: false, isUpToDate: void 0, currentCommitHash: "", latestCommitHash: "" };
+  const forkLatestCommit = commitRes.status === "fulfilled" ? commitRes.value : null;
+  return {
+    upstreamManifest: pair.upstreamManifest,
+    forkManifest: pair.forkManifest,
+    gitStatus,
+    forkLatestCommit
+  };
+}
+function evaluateChatu8UpdateState(localVersion, upstreamVersion, forkVersion, forkCommitInfo = null) {
   const hasUpstreamUpdate = Boolean(localVersion && upstreamVersion && compareChatu8BaseVersion(upstreamVersion, localVersion) > 0);
-  const upstreamAheadOfFork = Boolean(
-    upstreamVersion && forkVersion && compareChatu8BaseVersion(upstreamVersion, forkVersion) > 0
+  const forkSyncedUpstream = Boolean(
+    !hasUpstreamUpdate || upstreamVersion && forkVersion && compareChatu8BaseVersion(forkVersion, upstreamVersion) >= 0
   );
-  const updateAvailable = hasForkUpdate || hasUpstreamUpdate;
+  const hasForkVersionUpdate = Boolean(localVersion && forkVersion && compareChatu8ForkVersion(forkVersion, localVersion) > 0);
+  const localHash = String(forkCommitInfo?.currentCommitHash || "").trim().toLowerCase();
+  const remoteHash = String(forkCommitInfo?.latestCommitHash || forkCommitInfo?.forkLatestCommit?.sha || "").trim().toLowerCase();
+  const commitMismatch = Boolean(
+    localHash && remoteHash && !remoteHash.startsWith(localHash) && !localHash.startsWith(remoteHash)
+  );
+  const hasForkCommitUpdate = Boolean(
+    forkCommitInfo?.isForkRemote && (forkCommitInfo?.isUpToDate === false || commitMismatch)
+  );
+  const shortSha = forkCommitInfo?.forkLatestCommit?.shortSha || (remoteHash ? remoteHash.slice(0, 7) : "");
+  const commitMsg = forkCommitInfo?.forkLatestCommit?.message || "";
+  let reason = "uptodate";
+  let updateAvailable = false;
+  let canPullFromFork = false;
   let statusText = localVersion ? `\u2705 \u5DF2\u662F\u6700\u65B0\u7248\u672C v${localVersion}` : "";
   let statusClass = "uptodate";
-  if (hasForkUpdate) {
-    statusText = upstreamAheadOfFork
-      ? `\u{1F389} Fork \u53EF\u66F4\u65B0\u81F3 v${forkVersion}\uFF08\u5F53\u524D v${localVersion}\uFF1B\u4E0A\u6E38\u6700\u65B0 v${upstreamVersion}\uFF09`
-      : `\u{1F389} Fork \u6709\u65B0\u7248\u672C v${forkVersion}\uFF08\u5F53\u524D v${localVersion}\uFF09`;
+  if (hasUpstreamUpdate && !forkSyncedUpstream) {
+    reason = "upstream_waiting_fork";
+    updateAvailable = true;
+    canPullFromFork = false;
+    statusText = `\u{1F514} \u4E0A\u6E38\u5DF2\u53D1\u5E03 v${upstreamVersion}\uFF08\u4F60\u7684 Fork \u5F53\u524D v${forkVersion || localVersion} \u5C1A\u672A\u540C\u6B65\u7248\u672C\u53F7\uFF0C\u6682\u4E0D\u66F4\u65B0\uFF09`;
     statusClass = "available";
-  } else if (hasUpstreamUpdate) {
-    statusText = `\u{1F514} \u4E0A\u6E38\u5DF2\u53D1\u5E03 v${upstreamVersion}\uFF08\u4F60\u7684 Fork \u5F53\u524D v${forkVersion || localVersion}\uFF0C\u540C\u6B65 Fork \u540E\u5373\u53EF\u66F4\u65B0\uFF09`;
+  } else if (hasForkVersionUpdate) {
+    reason = "fork_version";
+    updateAvailable = true;
+    canPullFromFork = true;
+    statusText = `\u{1F389} Fork \u6709\u65B0\u7248\u672C v${forkVersion}\uFF08\u5F53\u524D v${localVersion}\uFF09`;
+    statusClass = "available";
+  } else if (!hasUpstreamUpdate && hasForkCommitUpdate) {
+    reason = "fork_commit";
+    updateAvailable = true;
+    canPullFromFork = true;
+    const msgSuffix = commitMsg ? `\uFF1A${commitMsg}` : "";
+    const shaTag = shortSha ? ` (${shortSha})` : "";
+    statusText = `\u{1F389} Fork \u6709\u65B0\u63D0\u4EA4${shaTag}${msgSuffix}\uFF08\u7248\u672C v${localVersion}\uFF09`;
     statusClass = "available";
   }
+  const hasForkUpdate = hasForkVersionUpdate || !hasUpstreamUpdate && hasForkCommitUpdate;
   return {
     hasForkUpdate,
+    hasForkVersionUpdate,
+    hasForkCommitUpdate,
     hasUpstreamUpdate,
-    upstreamAheadOfFork,
+    forkSyncedUpstream,
+    canPullFromFork,
+    reason,
     updateAvailable,
     statusText,
-    statusClass
+    statusClass,
+    shortSha,
+    commitMsg
   };
 }
 async function checkForUpdates() {
@@ -94930,10 +95040,11 @@ async function checkForUpdates() {
     console.error("Error fetching local manifest:", error);
   }
   const updateStatusElement = document.getElementById("ch-update-status");
-  console.log("Checking for updates (upstream + fork)...");
+  console.log("Checking for updates (upstream + fork + commit)...");
   try {
-    const { upstreamManifest, forkManifest } = await fetchChatu8ManifestPair();
-    if (!upstreamManifest && !forkManifest) {
+    const snapshot = await fetchChatu8UpdateSnapshot();
+    const { upstreamManifest, forkManifest, gitStatus, forkLatestCommit } = snapshot;
+    if (!upstreamManifest && !forkManifest && !gitStatus.ok) {
       console.error("Failed to fetch remote manifest for update check.");
       displayChangelog(null);
       if (updateStatusElement) {
@@ -94947,15 +95058,20 @@ async function checkForUpdates() {
     const forkVersion = forkManifest?.version || "";
     window.chatu8RemoteVersion = upstreamVersion || forkVersion;
     window.chatu8ForkVersion = forkVersion;
+    window.chatu8ForkLatestCommit = forkLatestCommit;
     const changelogText = upstreamManifest?.updata || forkManifest?.updata;
     if (changelogText) {
       displayChangelog(changelogText, window.chatu8LocalVersion);
     }
     if (window.chatu8LocalVersion) {
-      const state = evaluateChatu8UpdateState(window.chatu8LocalVersion, upstreamVersion, forkVersion);
+      const state = evaluateChatu8UpdateState(window.chatu8LocalVersion, upstreamVersion, forkVersion, {
+        ...gitStatus,
+        forkLatestCommit
+      });
+      window.chatu8LastUpdateState = state;
       window.chatu8UpdateAvailable = state.updateAvailable;
       if (state.updateAvailable) {
-        console.log(`Update notice: upstream=${upstreamVersion}, fork=${forkVersion}, current=${window.chatu8LocalVersion}`);
+        console.log(`Update notice (${state.reason}): upstream=${upstreamVersion}, fork=${forkVersion}, current=${window.chatu8LocalVersion}, sha=${state.shortSha || "-"}`);
       } else {
         console.log("Extension is up to date.");
       }
@@ -94983,13 +95099,12 @@ function updateVersionInfo() {
   }
   const updateIndicator = document.getElementById("ch-update-indicator");
   const titleUpdateNotification = document.getElementById("ch-title-update-notification");
-  if (window.chatu8UpdateAvailable) {
-    if (updateIndicator) {
-      updateIndicator.style.display = "inline";
-    }
-    if (titleUpdateNotification) {
-      titleUpdateNotification.style.display = "inline";
-    }
+  const displayVal = window.chatu8UpdateAvailable ? "inline" : "none";
+  if (updateIndicator) {
+    updateIndicator.style.display = displayVal;
+  }
+  if (titleUpdateNotification) {
+    titleUpdateNotification.style.display = displayVal;
   }
 }
 async function initUpdateCheck(settingsModal, check_update_func) {
@@ -117680,6 +117795,33 @@ async function initUI({ check_update: check_update2 }) {
       }
     }
   });
+  initWorkflowWebUI(settingsModal, {
+    getSettings: () => extension_settings116[extensionName],
+    saveSettings: () => saveSettingsDebounced73(),
+    getComfyUrl: () => extension_settings116[extensionName]?.comfyuiUrl || "http://127.0.0.1:8188",
+    getObjectInfo: async () => {
+      init_configDatabase();
+      return await getComfyuiCache("objectinfo") || {};
+    },
+    getFallbackCache: async () => {
+      init_configDatabase();
+      return await getFullComfyuiCache() || {};
+    },
+    saveFullComfyCache: async (cacheObj) => {
+      init_configDatabase();
+      return await saveFullComfyuiCache(cacheObj);
+    },
+    checkNodeSkippable,
+    stylInput,
+    stylishConfirm,
+    openOriginalVisualizer: visualizeWorkflow,
+    placeholderMap: (init_worker(), PLACEHOLDER_MAP),
+    showToast: (msg, type = "info") => {
+      if (typeof toastr !== "undefined" && typeof toastr[type] === "function") {
+        toastr[type](msg);
+      }
+    }
+  });
   settingsModal.find("#eidtwork").on("click", eidtwork);
   initImageUpload(settingsModal);
   initImageCache(settingsModal);
@@ -119105,13 +119247,39 @@ async function check_update() {
     setUpdateStatus("\u2705 \u66F4\u65B0\u6210\u529F\uFF0C\u6B63\u5728\u5237\u65B0\u9875\u9762...", "uptodate");
     setTimeout(() => location.reload(), 4e3);
   };
+  let preSnapshot = null;
+  let preState = null;
   try {
-    const { upstreamManifest, forkManifest } = await fetchChatu8ManifestPair();
+    preSnapshot = await fetchChatu8UpdateSnapshot();
+    const { upstreamManifest, forkManifest, gitStatus, forkLatestCommit } = preSnapshot;
     if (upstreamManifest?.version) window.chatu8RemoteVersion = upstreamManifest.version;
     if (forkManifest?.version) window.chatu8ForkVersion = forkManifest.version;
+    window.chatu8ForkLatestCommit = forkLatestCommit;
     const changelogText = upstreamManifest?.updata || forkManifest?.updata;
     if (changelogText) {
       displayChangelog(changelogText, window.chatu8LocalVersion);
+    }
+    if (window.chatu8LocalVersion) {
+      preState = evaluateChatu8UpdateState(
+        window.chatu8LocalVersion,
+        upstreamManifest?.version || "",
+        forkManifest?.version || "",
+        { ...gitStatus, forkLatestCommit }
+      );
+      window.chatu8LastUpdateState = preState;
+      window.chatu8UpdateAvailable = preState.updateAvailable;
+      updateVersionInfo();
+      if (preState.reason === "upstream_waiting_fork") {
+        const upVer = upstreamManifest?.version || "";
+        const fkVer = forkManifest?.version || window.chatu8LocalVersion;
+        toastr.info(
+          `\u4E0A\u6E38\u5DF2\u53D1\u5E03 v${upVer}\uFF0C\u4F60\u7684 Fork\uFF08\u5F53\u524D v${fkVer}\uFF09\u5C1A\u672A\u540C\u6B65\u7248\u672C\u53F7\uFF0C\u5DF2\u963B\u6B62\u62C9\u53D6\u4EE5\u4FDD\u62A4 Fork \u4EE3\u7801\u3002`,
+          "\u7B49\u5F85 Fork \u540C\u6B65\u7248\u672C",
+          { timeOut: 1e4 }
+        );
+        setUpdateStatus(preState.statusText, "available");
+        return true;
+      }
     }
   } catch (_) {
   }
@@ -119189,8 +119357,11 @@ async function check_update() {
     const local = window.chatu8LocalVersion;
     const upstream = window.chatu8RemoteVersion;
     const fork = window.chatu8ForkVersion;
-    const state = evaluateChatu8UpdateState(local, upstream, fork);
-    if (state.hasForkUpdate) {
+    const state = preState || evaluateChatu8UpdateState(local, upstream, fork, {
+      ...(preSnapshot?.gitStatus || {}),
+      forkLatestCommit: preSnapshot?.forkLatestCommit || window.chatu8ForkLatestCommit
+    });
+    if (state.hasForkVersionUpdate) {
       console.warn(`git \u62A5\u544A\u5DF2\u662F\u6700\u65B0\uFF0C\u4F46 Fork manifest \u7248\u672C\u4E0D\u4E00\u81F4\uFF1A\u672C\u5730 v${local}\uFF0CFork v${fork}`);
       toastr.warning(
         `\u68C0\u6D4B\u5230 Fork \u65B0\u7248\u672C v${fork}\uFF08\u5F53\u524D v${local}\uFF09\uFF0C\u4F46\u9152\u9986 git \u66F4\u65B0\u672A\u751F\u6548\u3002
@@ -119202,9 +119373,21 @@ async function check_update() {
       showReinstallGuide(`\u68C0\u6D4B\u5230 Fork \u65B0\u7248\u672C v${fork}\uFF0C\u4F46 git \u66F4\u65B0\u672A\u751F\u6548\uFF08\u5F53\u524D\u4ECD\u4E3A v${local}\uFF09\u3002`);
       return false;
     }
-    if (state.hasUpstreamUpdate) {
+    if (state.hasForkCommitUpdate) {
+      const shaTip = state.shortSha ? ` (${state.shortSha})` : "";
+      toastr.warning(
+        `\u68C0\u6D4B\u5230 Fork \u6709\u65B0\u63D0\u4EA4${shaTip}\uFF0C\u4F46\u9152\u9986 git \u66F4\u65B0\u672A\u751F\u6548\u3002
+\u5EFA\u8BAE\uFF1A\u68C0\u67E5\u7F51\u7EDC/\u4EE3\u7406\uFF0C\u6216\u5220\u9664\u63D2\u4EF6\u540E\u4ECE\u4F60\u7684 Fork \u4ED3\u5E93\u91CD\u65B0\u5B89\u88C5\u3002`,
+        "\u66F4\u65B0\u672A\u751F\u6548",
+        { timeOut: 15e3, extendedTimeOut: 8e3 }
+      );
+      setUpdateStatus(`\u26A0\uFE0F \u68C0\u6D4B\u5230 Fork \u65B0\u63D0\u4EA4${shaTip}\uFF0C\u4F46\u66F4\u65B0\u672A\u751F\u6548`, "error");
+      showReinstallGuide(`\u68C0\u6D4B\u5230 Fork \u65B0\u63D0\u4EA4${shaTip}\uFF0C\u4F46 git \u66F4\u65B0\u672A\u751F\u6548\u3002`);
+      return false;
+    }
+    if (state.reason === "upstream_waiting_fork") {
       toastr.info(
-        `\u4E0A\u6E38\u5DF2\u53D1\u5E03 v${upstream}\uFF0C\u4F60\u7684 Fork\uFF08\u5F53\u524D v${fork || local}\uFF09\u5C1A\u672A\u540C\u6B65\uFF0C\u5DF2\u4FDD\u6301 Fork \u7248\u672C\u4E0D\u88AB\u8986\u76D6\u3002\u8BF7\u5148\u540C\u6B65 Fork \u540E\u518D\u70B9\u6B64\u66F4\u65B0\u3002`,
+        `\u4E0A\u6E38\u5DF2\u53D1\u5E03 v${upstream}\uFF0C\u4F60\u7684 Fork\uFF08\u5F53\u524D v${fork || local}\uFF09\u5C1A\u672A\u540C\u6B65\u7248\u672C\u53F7\uFF0C\u5DF2\u4FDD\u6301 Fork \u7248\u672C\u4E0D\u88AB\u8986\u76D6\u3002`,
         "\u7B49\u5F85 Fork \u540C\u6B65",
         { timeOut: 1e4 }
       );
@@ -119262,10 +119445,10 @@ async function checkForUpdates2() {
     console.error("Error fetching local manifest:", error);
   }
   const updateNotesElement = document.getElementById("ch-update-notes");
-  console.log("Checking for updates (upstream + fork)...", updateNotesElement);
+  console.log("Checking for updates (upstream + fork + commit)...", updateNotesElement);
   try {
-    const { upstreamManifest, forkManifest } = await fetchChatu8ManifestPair();
-    if (!upstreamManifest && !forkManifest) {
+    const { upstreamManifest, forkManifest, gitStatus, forkLatestCommit } = await fetchChatu8UpdateSnapshot();
+    if (!upstreamManifest && !forkManifest && !gitStatus.ok) {
       console.error("Failed to fetch remote manifest for update check.");
       if (updateNotesElement) {
         updateNotesElement.textContent = "\u65E0\u6CD5\u83B7\u53D6\u6700\u65B0\u66F4\u65B0\uFF0C\u5C1D\u8BD5\u70B9\u51FB\u66F4\u65B0\u6309\u94AE\uFF0C\u68C0\u67E5\u66F4\u65B0\u3002";
@@ -119277,6 +119460,7 @@ async function checkForUpdates2() {
     const forkVersion = forkManifest?.version || "";
     window.chatu8RemoteVersion = upstreamVersion || forkVersion;
     window.chatu8ForkVersion = forkVersion;
+    window.chatu8ForkLatestCommit = forkLatestCommit;
     const changelogText = upstreamManifest?.updata || forkManifest?.updata;
     if (updateNotesElement && changelogText) {
       updateNotesElement.textContent = changelogText;
@@ -119285,10 +119469,14 @@ async function checkForUpdates2() {
       }));
     }
     if (window.chatu8LocalVersion) {
-      const state = evaluateChatu8UpdateState(window.chatu8LocalVersion, upstreamVersion, forkVersion);
+      const state = evaluateChatu8UpdateState(window.chatu8LocalVersion, upstreamVersion, forkVersion, {
+        ...gitStatus,
+        forkLatestCommit
+      });
+      window.chatu8LastUpdateState = state;
       window.chatu8UpdateAvailable = state.updateAvailable;
       if (state.updateAvailable) {
-        console.log(`Update notice: upstream=${upstreamVersion}, fork=${forkVersion}, current=${window.chatu8LocalVersion}`);
+        console.log(`Update notice (${state.reason}): upstream=${upstreamVersion}, fork=${forkVersion}, current=${window.chatu8LocalVersion}, sha=${state.shortSha || "-"}`);
       } else {
         console.log("Extension is up to date.");
       }
@@ -119325,7 +119513,8 @@ async function main() {
     "styles/ai-assistant.css",
     "styles/summary-manager.css",
     "styles/promptTriggerEditor.css",
-    "styles/lora-manager.css"
+    "styles/lora-manager.css",
+    "styles/workflow-webui.css"
   ];
   cssFiles.forEach(loadCSS);
   const mergedSettings = { ...JSON.parse(JSON.stringify(defaultSettings)), ...extension_settings119[extensionName] };

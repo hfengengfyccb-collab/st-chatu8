@@ -254,9 +254,10 @@
         <div class="st-chatu8-field-col">
             <label for="worker">工作流 (JSON)</label>
             <textarea id="worker" class="st-chatu8-textarea" rows="5"></textarea>
-            <div style="display: flex; gap: 10px; align-self: flex-end; margin-top: 10px;">
+            <div style="display: flex; gap: 10px; align-self: flex-end; margin-top: 10px; flex-wrap: wrap; justify-content: flex-end;">
                 <button id="eidtwork" class="st-chatu8-btn">简易修改</button>
-                <button id="visualize_workflow" class="st-chatu8-btn"><i class="fa-solid fa-diagram-project"></i> 可视化</button>
+                <button id="webui_visualize_workflow" class="st-chatu8-btn st-chatu8-lm-primary-btn" style="flex: 0 0 auto;" title="SD-WebUI 风格参数可视化界面"><i class="fa-solid fa-sliders"></i> 参数可视化</button>
+                <button id="visualize_workflow" class="st-chatu8-btn" title="原版节点连线视图"><i class="fa-solid fa-diagram-project"></i> 节点图</button>
             </div>
         </div>
     </div>

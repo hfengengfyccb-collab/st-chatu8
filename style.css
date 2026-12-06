@@ -22,6 +22,7 @@
 @import url('./styles/video_asset_gen.css');
 @import url('./styles/presetBox.css');
 @import url('./styles/lora-manager.css');
+@import url('./styles/workflow-webui.css');
 
 /* Sub-navigation styles */
 .st-chatu8-sub-nav {

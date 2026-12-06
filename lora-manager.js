@@ -15,6 +15,15 @@ const LORA_EXT_RE = /\.(?:safetensors|ckpt|pt|bin)$/i;
 const LORA_TAG_GLOBAL_RE = /<lora:([^:>]+):([^:>]+)(?::([^:>]+))?(?::[^>]+)?>/gi;
 const DEFAULT_COMFY_URL = "http://127.0.0.1:8188";
 const PROTECTED_WORKFLOW_NAMES = new Set(["默认", "默认人物一致", "面部细化"]);
+const VIDEO_PREVIEW_EXT_RE = /\.(?:mp4|webm|mov|m4v|mkv)(?:$|[?#&])/i;
+const BROWSE_STATE_STORAGE_KEY = "st_chatu8_lm_browse_state_v1";
+const IDB_PREVIEW_DB_NAME = "st-chatu8-lm-preview-cache";
+const IDB_PREVIEW_DB_VERSION = 1;
+const IDB_PREVIEW_STORE_NAME = "previews";
+const IDB_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const IDB_MAX_VIDEO_BYTES = 8 * 1024 * 1024;
+const IDB_MAX_ENTRIES = 400;
+const IDB_MAX_TOTAL_BYTES = 120 * 1024 * 1024;
 
 // -------------------- 纯工具与节点读写逻辑（无 DOM 依赖，可独立单测） --------------------
 
@@ -366,6 +375,70 @@ export function mergeTriggerWordsIntoPrompt(existingPrompt, triggerWords) {
   };
 }
 
+export function isVideoPreviewUrl(previewUrl) {
+  if (!previewUrl || typeof previewUrl !== "string") return false;
+  const raw = previewUrl.trim();
+  if (!raw) return false;
+  const candidates = [raw];
+  try {
+    candidates.push(decodeURIComponent(raw));
+  } catch {
+    // ignore malformed URI sequence
+  }
+  const qIdx = raw.indexOf("?");
+  if (qIdx >= 0) {
+    try {
+      const sp = new URLSearchParams(raw.slice(qIdx + 1));
+      const p = sp.get("path");
+      if (p) candidates.push(p);
+    } catch {
+      // ignore
+    }
+  }
+  return candidates.some((item) => VIDEO_PREVIEW_EXT_RE.test(String(item || "").trim()));
+}
+
+export function buildPreviewCacheKey(previewUrl, modified = "") {
+  if (!previewUrl || typeof previewUrl !== "string") return "";
+  let pathPart = previewUrl.trim();
+  try {
+    if (/^https?:\/\//i.test(pathPart)) {
+      const parsed = new URL(pathPart);
+      pathPart = `${parsed.pathname}${parsed.search}`;
+    }
+  } catch {
+    // fallback to raw
+  }
+  if (!pathPart.startsWith("/")) {
+    pathPart = `/${pathPart}`;
+  }
+  const modStr = modified !== undefined && modified !== null && modified !== "" ? String(modified) : "0";
+  return `${pathPart}::${modStr}`;
+}
+
+export function normalizeBrowseState(raw) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  const rawPages = Number(obj.loadedPages);
+  const loadedPages = Number.isFinite(rawPages) ? Math.min(4, Math.max(1, Math.floor(rawPages))) : 1;
+  const rawScroll = Number(obj.scrollTop);
+  const scrollTop = Number.isFinite(rawScroll) && rawScroll > 0 ? Math.round(rawScroll) : 0;
+  const rawUpdated = Number(obj.updatedAt);
+  const updatedAt = Number.isFinite(rawUpdated) && rawUpdated > 0 ? rawUpdated : 0;
+  const validSorts = new Set(["name:asc", "name:desc", "date:desc", "usage:desc"]);
+  const sortBy = typeof obj.sortBy === "string" && validSorts.has(obj.sortBy) ? obj.sortBy : "name:asc";
+  return {
+    folder: typeof obj.folder === "string" ? obj.folder : "",
+    baseModel: typeof obj.baseModel === "string" ? obj.baseModel : "",
+    sortBy,
+    favoritesOnly: Boolean(obj.favoritesOnly),
+    blurNsfw: Boolean(obj.blurNsfw),
+    search: typeof obj.search === "string" ? obj.search : "",
+    loadedPages,
+    scrollTop,
+    updatedAt,
+  };
+}
+
 // -------------------- 模块运行时状态（仅 UI 激活时使用） --------------------
 
 let moduleCtx = {
@@ -402,11 +475,16 @@ let uiState = {
   metaLoadedForUrl: "",
   activeDetailItem: null,
   drawerOpen: false,
+  loadedPages: 1,
+  savedScrollTop: 0,
   previewBlobCache: new Map(),
 };
 
 let workerWatchTimer = null;
 let searchDebounceTimer = null;
+let scrollSaveTimer = null;
+let idbDbPromise = null;
+let idbCleanupRunning = false;
 
 function notifyToast(msg, type = "info") {
   try {
@@ -533,6 +611,16 @@ function writeWorkflowBackToEditor(workflowObj, options = {}) {
   }
 
   moduleCtx.saveSettings?.();
+
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    try {
+      window.dispatchEvent(
+        new CustomEvent("st-chatu8-lm-workflow-updated", { detail: { workflowObj } })
+      );
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function appendTriggerWordsToFixedPrompt(words) {
@@ -680,10 +768,283 @@ async function fetchLorasPage(append = false) {
   }
 }
 
-function clearPreviewBlobCache() {
-  for (const blobUrl of uiState.previewBlobCache.values()) {
+// -------------------- IndexedDB 持久化预览缓存 & 浏览位置记忆 --------------------
+
+function buildCurrentBrowseStateSnapshot() {
+  const modalBody = typeof document !== "undefined" ? document.getElementById("st_chatu8_lm_modal_body") : null;
+  const currentScroll = modalBody ? Math.max(0, Math.round(modalBody.scrollTop || 0)) : uiState.savedScrollTop || 0;
+  return normalizeBrowseState({
+    folder: uiState.folder,
+    baseModel: uiState.baseModel,
+    sortBy: uiState.sortBy,
+    favoritesOnly: uiState.favoritesOnly,
+    blurNsfw: uiState.blurNsfw,
+    search: uiState.search,
+    loadedPages: uiState.loadedPages || uiState.page || 1,
+    scrollTop: currentScroll,
+    updatedAt: Date.now(),
+  });
+}
+
+function saveBrowseState(options = {}) {
+  const snapshot = buildCurrentBrowseStateSnapshot();
+  if (typeof options.scrollTop === "number") {
+    snapshot.scrollTop = Math.max(0, Math.round(options.scrollTop));
+  }
+  if (typeof options.loadedPages === "number") {
+    snapshot.loadedPages = Math.min(4, Math.max(1, Math.floor(options.loadedPages)));
+  }
+  uiState.savedScrollTop = snapshot.scrollTop;
+  uiState.loadedPages = snapshot.loadedPages;
+
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(BROWSE_STATE_STORAGE_KEY, JSON.stringify(snapshot));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+
+  try {
+    const s = getSettingsSafe();
+    s.lm_browse_state = snapshot;
+    if (options.persistSettings !== false) {
+      moduleCtx.saveSettings?.();
+    }
+  } catch {
+    // ignore
+  }
+  return snapshot;
+}
+
+function loadPersistedBrowseState() {
+  let lsState = null;
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const raw = window.localStorage.getItem(BROWSE_STATE_STORAGE_KEY);
+      if (raw) lsState = normalizeBrowseState(JSON.parse(raw));
+    }
+  } catch {
+    lsState = null;
+  }
+
+  let settingsState = null;
+  try {
+    const s = getSettingsSafe();
+    if (s.lm_browse_state && typeof s.lm_browse_state === "object") {
+      settingsState = normalizeBrowseState(s.lm_browse_state);
+    }
+  } catch {
+    settingsState = null;
+  }
+
+  if (lsState && settingsState) {
+    return lsState.updatedAt >= settingsState.updatedAt ? lsState : settingsState;
+  }
+  return lsState || settingsState || normalizeBrowseState(null);
+}
+
+function openPreviewCacheDb() {
+  if (typeof indexedDB === "undefined") {
+    return Promise.resolve(null);
+  }
+  if (idbDbPromise) return idbDbPromise;
+  idbDbPromise = new Promise((resolve) => {
     try {
-      URL.revokeObjectURL(blobUrl);
+      const req = indexedDB.open(IDB_PREVIEW_DB_NAME, IDB_PREVIEW_DB_VERSION);
+      req.onupgradeneeded = (event) => {
+        const db = event.target.result;
+        if (!db.objectStoreNames.contains(IDB_PREVIEW_STORE_NAME)) {
+          const store = db.createObjectStore(IDB_PREVIEW_STORE_NAME, { keyPath: "key" });
+          store.createIndex("lastUsedAt", "lastUsedAt", { unique: false });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => {
+        idbDbPromise = null;
+        resolve(null);
+      };
+    } catch {
+      idbDbPromise = null;
+      resolve(null);
+    }
+  });
+  return idbDbPromise;
+}
+
+async function getIdbPreviewRecord(key) {
+  if (!key) return null;
+  const db = await openPreviewCacheDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_PREVIEW_STORE_NAME, "readonly");
+      const store = tx.objectStore(IDB_PREVIEW_STORE_NAME);
+      const req = store.get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function touchIdbPreviewRecord(record) {
+  if (!record || !record.key) return;
+  const db = await openPreviewCacheDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(IDB_PREVIEW_STORE_NAME, "readwrite");
+    tx.objectStore(IDB_PREVIEW_STORE_NAME).put({
+      ...record,
+      lastUsedAt: Date.now(),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+async function putIdbPreviewRecord(key, buffer, mimeType) {
+  if (!key || !buffer) return;
+  const db = await openPreviewCacheDb();
+  if (!db) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_PREVIEW_STORE_NAME, "readwrite");
+      tx.objectStore(IDB_PREVIEW_STORE_NAME).put({
+        key,
+        buffer,
+        mimeType: mimeType || "application/octet-stream",
+        size: buffer.byteLength,
+        lastUsedAt: Date.now(),
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+  enforceIdbPreviewQuota().catch(() => {});
+}
+
+async function enforceIdbPreviewQuota() {
+  if (idbCleanupRunning) return;
+  idbCleanupRunning = true;
+  try {
+    const db = await openPreviewCacheDb();
+    if (!db) return;
+    const records = await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_PREVIEW_STORE_NAME, "readonly");
+        const index = tx.objectStore(IDB_PREVIEW_STORE_NAME).index("lastUsedAt");
+        const list = [];
+        const req = index.openCursor();
+        req.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (cursor) {
+            list.push({ key: cursor.value.key, size: Number(cursor.value.size) || 0 });
+            cursor.continue();
+          } else {
+            resolve(list);
+          }
+        };
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+
+    let totalCount = records.length;
+    let totalBytes = records.reduce((acc, r) => acc + r.size, 0);
+    if (totalCount <= IDB_MAX_ENTRIES && totalBytes <= IDB_MAX_TOTAL_BYTES) {
+      return;
+    }
+
+    const keysToDelete = [];
+    for (const item of records) {
+      if (totalCount <= IDB_MAX_ENTRIES && totalBytes <= IDB_MAX_TOTAL_BYTES) break;
+      keysToDelete.push(item.key);
+      totalCount -= 1;
+      totalBytes -= item.size;
+    }
+
+    if (keysToDelete.length > 0) {
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(IDB_PREVIEW_STORE_NAME, "readwrite");
+          const store = tx.objectStore(IDB_PREVIEW_STORE_NAME);
+          for (const k of keysToDelete) store.delete(k);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    }
+  } finally {
+    idbCleanupRunning = false;
+  }
+}
+
+async function getIdbPreviewStats() {
+  const db = await openPreviewCacheDb();
+  if (!db) return { count: 0, totalBytes: 0 };
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_PREVIEW_STORE_NAME, "readonly");
+      const store = tx.objectStore(IDB_PREVIEW_STORE_NAME);
+      let count = 0;
+      let totalBytes = 0;
+      const req = store.openCursor();
+      req.onsuccess = (e) => {
+        const cursor = e.target.result;
+        if (cursor) {
+          count += 1;
+          totalBytes += Number(cursor.value?.size) || 0;
+          cursor.continue();
+        } else {
+          resolve({ count, totalBytes });
+        }
+      };
+      req.onerror = () => resolve({ count: 0, totalBytes: 0 });
+    } catch {
+      resolve({ count: 0, totalBytes: 0 });
+    }
+  });
+}
+
+async function clearIdbPreviewCache() {
+  clearPreviewBlobCache();
+  const db = await openPreviewCacheDb();
+  if (!db) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_PREVIEW_STORE_NAME, "readwrite");
+      tx.objectStore(IDB_PREVIEW_STORE_NAME).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function refreshCacheButtonTooltip() {
+  const btn = typeof document !== "undefined" ? document.getElementById("st_chatu8_lm_clear_cache_btn") : null;
+  if (!btn) return;
+  try {
+    const stats = await getIdbPreviewStats();
+    const mb = (stats.totalBytes / (1024 * 1024)).toFixed(1);
+    btn.title = `清理本地预览缓存（已缓存 ${stats.count} 条 / ${mb} MB）`;
+  } catch {
+    btn.title = "清理本地预览缓存";
+  }
+}
+
+function clearPreviewBlobCache() {
+  for (const entry of uiState.previewBlobCache.values()) {
+    try {
+      if (entry && entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
     } catch {
       // ignore
     }
@@ -691,38 +1052,136 @@ function clearPreviewBlobCache() {
   uiState.previewBlobCache.clear();
 }
 
-function hydratePreviewImage(imgEl, previewUrl) {
-  if (!imgEl || !previewUrl) return;
+function replaceWithMediaPlaceholder(mediaEl) {
+  if (!mediaEl || !mediaEl.parentElement) return;
+  const placeholder = document.createElement("div");
+  placeholder.className = "st-chatu8-lm-card-placeholder";
+  placeholder.innerHTML = '<i class="fa-solid fa-image"></i>';
+  mediaEl.replaceWith(placeholder);
+}
+
+function createVideoPreviewElement(className, altTitle = "", withControls = false) {
+  const video = document.createElement("video");
+  video.className = className;
+  video.muted = true;
+  video.loop = true;
+  video.autoplay = true;
+  video.playsInline = true;
+  video.setAttribute("muted", "");
+  video.setAttribute("loop", "");
+  video.setAttribute("autoplay", "");
+  video.setAttribute("playsinline", "");
+  video.setAttribute("webkit-playsinline", "");
+  video.preload = "metadata";
+  if (withControls) {
+    video.controls = true;
+  }
+  if (altTitle) video.setAttribute("aria-label", altTitle);
+  return video;
+}
+
+function attachMediaSource(mediaEl, srcUrl, mimeType = "", className = "", isDetail = false) {
+  if (!mediaEl || !mediaEl.isConnected) return;
+  const isVideoBlob = typeof mimeType === "string" && mimeType.toLowerCase().startsWith("video/");
+  let targetEl = mediaEl;
+
+  if (isVideoBlob && mediaEl.tagName !== "VIDEO") {
+    const videoEl = createVideoPreviewElement(
+      className || (isDetail ? "st-chatu8-lm-detail-video" : "st-chatu8-lm-card-video"),
+      mediaEl.getAttribute("alt") || "",
+      isDetail
+    );
+    videoEl.addEventListener("error", () => replaceWithMediaPlaceholder(videoEl), { once: true });
+    mediaEl.replaceWith(videoEl);
+    targetEl = videoEl;
+  }
+
+  targetEl.src = srcUrl;
+  if (targetEl.tagName === "VIDEO") {
+    try {
+      targetEl.play().catch(() => {});
+    } catch {
+      // ignore autoplay restriction
+    }
+  }
+}
+
+async function hydratePreviewMedia(mediaEl, item, options = {}) {
+  if (!mediaEl || !item?.preview_url) return;
+  const { className = "", isDetail = false } = options;
+  const previewUrl = item.preview_url;
   const baseUrl = getNormalizedComfyUrl();
   const fullUrl = /^https?:\/\//i.test(previewUrl)
     ? previewUrl
     : `${baseUrl}${previewUrl.startsWith("/") ? "" : "/"}${previewUrl}`;
 
-  const auth = String(getSettingsSafe().comfyui_auth || "").trim();
-  if (!auth) {
-    imgEl.src = fullUrl;
+  const cacheKey = buildPreviewCacheKey(previewUrl, item.modified);
+  mediaEl.dataset.pendingCacheKey = cacheKey;
+  mediaEl.addEventListener("error", () => replaceWithMediaPlaceholder(mediaEl), { once: true });
+
+  // 1. 内存缓存命中
+  const memCached = uiState.previewBlobCache.get(cacheKey);
+  if (memCached && memCached.objectUrl) {
+    attachMediaSource(mediaEl, memCached.objectUrl, memCached.mimeType, className, isDetail);
     return;
   }
 
-  const cached = uiState.previewBlobCache.get(fullUrl);
-  if (cached) {
-    imgEl.src = cached;
-    return;
-  }
-
-  imgEl.dataset.pendingUrl = fullUrl;
-  fetch(fullUrl)
-    .then((res) => (res.ok ? res.blob() : Promise.reject(new Error(String(res.status)))))
-    .then((blob) => {
+  // 2. IndexedDB 持久缓存命中（退出酒馆重进仍直接读取）
+  try {
+    const idbRec = await getIdbPreviewRecord(cacheKey);
+    if (idbRec && idbRec.buffer) {
+      const resolvedMime =
+        idbRec.mimeType || (isVideoPreviewUrl(previewUrl) ? "video/mp4" : "image/jpeg");
+      const blob = new Blob([idbRec.buffer], { type: resolvedMime });
       const objectUrl = URL.createObjectURL(blob);
-      uiState.previewBlobCache.set(fullUrl, objectUrl);
-      if (imgEl.dataset.pendingUrl === fullUrl && imgEl.isConnected) {
-        imgEl.src = objectUrl;
+      uiState.previewBlobCache.set(cacheKey, { objectUrl, mimeType: resolvedMime });
+      touchIdbPreviewRecord(idbRec).catch(() => {});
+      if (mediaEl.dataset.pendingCacheKey === cacheKey && mediaEl.isConnected) {
+        attachMediaSource(mediaEl, objectUrl, resolvedMime, className, isDetail);
       }
-    })
-    .catch(() => {
-      imgEl.classList.add("is-broken");
-    });
+      return;
+    }
+  } catch {
+    // fallback to network
+  }
+
+  // 3. 网络拉取并写入 IndexedDB（自动通过全局拦截器附带 comfyui_auth）
+  const auth = String(getSettingsSafe().comfyui_auth || "").trim();
+  try {
+    const res = await fetch(fullUrl);
+    if (!res.ok) throw new Error(String(res.status));
+    const blob = await res.blob();
+    const isVid =
+      (blob.type && blob.type.toLowerCase().startsWith("video/")) || isVideoPreviewUrl(previewUrl);
+    const resolvedMime = blob.type || (isVid ? "video/mp4" : "image/jpeg");
+    const objectUrl = URL.createObjectURL(blob);
+    uiState.previewBlobCache.set(cacheKey, { objectUrl, mimeType: resolvedMime });
+
+    if (mediaEl.dataset.pendingCacheKey === cacheKey && mediaEl.isConnected) {
+      attachMediaSource(mediaEl, objectUrl, resolvedMime, className, isDetail);
+    }
+
+    const maxBytes = isVid ? IDB_MAX_VIDEO_BYTES : IDB_MAX_IMAGE_BYTES;
+    if (blob.size > 0 && blob.size <= maxBytes) {
+      blob
+        .arrayBuffer()
+        .then((buf) => putIdbPreviewRecord(cacheKey, buf, resolvedMime))
+        .then(() => refreshCacheButtonTooltip())
+        .catch(() => {});
+    }
+  } catch {
+    if (!auth && mediaEl.isConnected) {
+      attachMediaSource(
+        mediaEl,
+        fullUrl,
+        isVideoPreviewUrl(previewUrl) ? "video/mp4" : "image/jpeg",
+        className,
+        isDetail
+      );
+    } else {
+      replaceWithMediaPlaceholder(mediaEl);
+    }
+  }
 }
 
 // -------------------- HTML 转义与共用组件渲染 --------------------
@@ -1164,6 +1623,9 @@ function ensureLoraManagerModal() {
           <button type="button" class="st-chatu8-lm-filter-pill" id="st_chatu8_lm_nsfw_btn" title="NSFW 预览模糊开关">
             <i class="fa-solid fa-eye"></i>
           </button>
+          <button type="button" class="st-chatu8-lm-filter-pill" id="st_chatu8_lm_clear_cache_btn" title="清理本地预览缓存">
+            <i class="fa-solid fa-broom"></i>
+          </button>
           <button type="button" class="st-chatu8-lm-filter-pill" id="st_chatu8_lm_refresh_btn" title="刷新列表">
             <i class="fa-solid fa-rotate"></i>
           </button>
@@ -1229,6 +1691,8 @@ function bindModalStaticEvents(modal) {
     clearTimeout(searchDebounceTimer);
     searchDebounceTimer = setTimeout(() => {
       uiState.page = 1;
+      uiState.loadedPages = 1;
+      saveBrowseState({ scrollTop: 0, loadedPages: 1 });
       reloadModalLoras();
     }, 300);
   });
@@ -1237,6 +1701,8 @@ function bindModalStaticEvents(modal) {
     uiState.search = "";
     clearBtn.style.display = "none";
     uiState.page = 1;
+    uiState.loadedPages = 1;
+    saveBrowseState({ scrollTop: 0, loadedPages: 1 });
     reloadModalLoras();
   });
 
@@ -1245,6 +1711,8 @@ function bindModalStaticEvents(modal) {
     uiState.favoritesOnly = !uiState.favoritesOnly;
     favBtn.classList.toggle("is-active", uiState.favoritesOnly);
     uiState.page = 1;
+    uiState.loadedPages = 1;
+    saveBrowseState({ scrollTop: 0, loadedPages: 1 });
     reloadModalLoras();
   });
 
@@ -1253,23 +1721,43 @@ function bindModalStaticEvents(modal) {
     uiState.blurNsfw = !uiState.blurNsfw;
     nsfwBtn.classList.toggle("is-active", uiState.blurNsfw);
     nsfwBtn.querySelector("i").className = uiState.blurNsfw ? "fa-solid fa-eye-slash" : "fa-solid fa-eye";
+    saveBrowseState();
+    renderLoraGrid();
+  });
+
+  modal.querySelector("#st_chatu8_lm_clear_cache_btn").addEventListener("click", async () => {
+    const stats = await getIdbPreviewStats();
+    const mb = (stats.totalBytes / (1024 * 1024)).toFixed(1);
+    const confirmed = window.confirm(
+      `当前设备已缓存 ${stats.count} 个 LoRA 预览（约 ${mb} MB），确认清空本地缓存并重新加载？`
+    );
+    if (!confirmed) return;
+    await clearIdbPreviewCache();
+    await refreshCacheButtonTooltip();
+    notifyToast("已清空本地 LoRA 预览缓存", "success");
     renderLoraGrid();
   });
 
   modal.querySelector("#st_chatu8_lm_refresh_btn").addEventListener("click", () => {
     uiState.page = 1;
+    uiState.loadedPages = 1;
+    saveBrowseState({ scrollTop: 0, loadedPages: 1 });
     reloadModalLoras(true);
   });
 
   modal.querySelector("#st_chatu8_lm_folder_select").addEventListener("change", (e) => {
     uiState.folder = e.target.value;
     uiState.page = 1;
+    uiState.loadedPages = 1;
+    saveBrowseState({ scrollTop: 0, loadedPages: 1 });
     reloadModalLoras();
   });
 
   modal.querySelector("#st_chatu8_lm_sort_select").addEventListener("change", (e) => {
     uiState.sortBy = e.target.value;
     uiState.page = 1;
+    uiState.loadedPages = 1;
+    saveBrowseState({ scrollTop: 0, loadedPages: 1 });
     reloadModalLoras();
   });
 
@@ -1277,6 +1765,34 @@ function bindModalStaticEvents(modal) {
     if (uiState.loadingMore || uiState.page >= uiState.totalPages) return;
     uiState.page += 1;
     loadMoreModalLoras();
+  });
+
+  const modalBody = modal.querySelector("#st_chatu8_lm_modal_body");
+  if (modalBody) {
+    modalBody.addEventListener(
+      "scroll",
+      () => {
+        if (!uiState.modalOpen) return;
+        uiState.savedScrollTop = Math.max(0, Math.round(modalBody.scrollTop || 0));
+        clearTimeout(scrollSaveTimer);
+        scrollSaveTimer = setTimeout(() => {
+          saveBrowseState({ scrollTop: uiState.savedScrollTop });
+        }, 250);
+      },
+      { passive: true }
+    );
+  }
+
+  const flushOnLeave = () => {
+    if (uiState.modalOpen) {
+      saveBrowseState({ persistSettings: false });
+    }
+  };
+  window.addEventListener("pagehide", flushOnLeave);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      flushOnLeave();
+    }
   });
 
   modal.querySelector("#st_chatu8_lm_detail_sheet").addEventListener("click", (e) => {
@@ -1298,17 +1814,57 @@ function bindModalStaticEvents(modal) {
   });
 }
 
+function applyBrowseStateToControls(modal, browseState) {
+  uiState.folder = browseState.folder;
+  uiState.baseModel = browseState.baseModel;
+  uiState.sortBy = browseState.sortBy;
+  uiState.favoritesOnly = browseState.favoritesOnly;
+  uiState.blurNsfw = browseState.blurNsfw;
+  uiState.search = browseState.search;
+  uiState.loadedPages = browseState.loadedPages || 1;
+  uiState.savedScrollTop = browseState.scrollTop || 0;
+
+  const searchInput = modal.querySelector("#st_chatu8_lm_search_input");
+  const clearBtn = modal.querySelector("#st_chatu8_lm_search_clear");
+  if (searchInput) searchInput.value = uiState.search;
+  if (clearBtn) clearBtn.style.display = uiState.search ? "" : "none";
+
+  const favBtn = modal.querySelector("#st_chatu8_lm_fav_btn");
+  if (favBtn) favBtn.classList.toggle("is-active", uiState.favoritesOnly);
+
+  const nsfwBtn = modal.querySelector("#st_chatu8_lm_nsfw_btn");
+  if (nsfwBtn) {
+    nsfwBtn.classList.toggle("is-active", uiState.blurNsfw);
+    const icon = nsfwBtn.querySelector("i");
+    if (icon) icon.className = uiState.blurNsfw ? "fa-solid fa-eye-slash" : "fa-solid fa-eye";
+  }
+
+  const sortSel = modal.querySelector("#st_chatu8_lm_sort_select");
+  if (sortSel) sortSel.value = uiState.sortBy;
+}
+
 export async function openLoraManagerModal() {
   const modal = ensureLoraManagerModal();
+  const saved = loadPersistedBrowseState();
+  applyBrowseStateToControls(modal, saved);
+
   uiState.modalOpen = true;
   uiState.page = 1;
   modal.style.display = "flex";
   modal.querySelector("#st_chatu8_lm_endpoint_label").textContent = getNormalizedComfyUrl();
   renderModalTargetBar();
-  await reloadModalLoras(false);
+  refreshCacheButtonTooltip().catch(() => {});
+
+  await reloadModalLoras(false, {
+    targetPages: saved.loadedPages || 1,
+    restoreScrollTop: saved.scrollTop || 0,
+  });
 }
 
 export function closeLoraManagerModal() {
+  if (uiState.modalOpen) {
+    saveBrowseState();
+  }
   const modal = document.getElementById("st-chatu8-lm-modal");
   if (modal) modal.style.display = "none";
   uiState.modalOpen = false;
@@ -1329,24 +1885,41 @@ function renderFilterChipsAndFolders() {
     allChip.addEventListener("click", () => {
       uiState.baseModel = "";
       uiState.page = 1;
+      uiState.loadedPages = 1;
+      saveBrowseState({ scrollTop: 0, loadedPages: 1 });
       renderFilterChipsAndFolders();
       reloadModalLoras();
     });
     chipsContainer.appendChild(allChip);
 
+    let activeChipEl = uiState.baseModel === "" ? allChip : null;
     uiState.baseModels.forEach((bm) => {
       const chip = document.createElement("button");
       chip.type = "button";
-      chip.className = `st-chatu8-lm-chip ${uiState.baseModel === bm.name ? "is-active" : ""}`;
+      const isAct = uiState.baseModel === bm.name;
+      chip.className = `st-chatu8-lm-chip ${isAct ? "is-active" : ""}`;
       chip.textContent = bm.count != null ? `${bm.name} (${bm.count})` : bm.name;
       chip.addEventListener("click", () => {
         uiState.baseModel = uiState.baseModel === bm.name ? "" : bm.name;
         uiState.page = 1;
+        uiState.loadedPages = 1;
+        saveBrowseState({ scrollTop: 0, loadedPages: 1 });
         renderFilterChipsAndFolders();
         reloadModalLoras();
       });
       chipsContainer.appendChild(chip);
+      if (isAct) activeChipEl = chip;
     });
+
+    if (activeChipEl && typeof activeChipEl.scrollIntoView === "function") {
+      requestAnimationFrame(() => {
+        try {
+          activeChipEl.scrollIntoView({ inline: "center", block: "nearest" });
+        } catch {
+          // ignore
+        }
+      });
+    }
   }
 
   if (folderSelect) {
@@ -1428,9 +2001,13 @@ function renderModalTargetBar() {
   bar.querySelector("#st_chatu8_lm_open_mounted_btn").addEventListener("click", openMountedDrawer);
 }
 
-async function reloadModalLoras(forceMeta = false) {
+async function reloadModalLoras(forceMeta = false, options = {}) {
+  const targetPages = Math.min(4, Math.max(1, Number(options.targetPages) || 1));
+  const restoreScrollTop = Math.max(0, Number(options.restoreScrollTop) || 0);
+
   uiState.loading = true;
   uiState.errorText = "";
+  uiState.page = 1;
   renderModalStatus();
   const grid = document.getElementById("st_chatu8_lm_grid");
   if (grid) grid.innerHTML = "";
@@ -1439,9 +2016,44 @@ async function reloadModalLoras(forceMeta = false) {
 
   try {
     await fetchLorasMetadataIfNeeded(forceMeta);
+    let corrected = false;
+    if (uiState.folder && uiState.folders.length > 0 && !uiState.folders.includes(uiState.folder)) {
+      uiState.folder = "";
+      corrected = true;
+    }
+    if (
+      uiState.baseModel &&
+      uiState.baseModels.length > 0 &&
+      !uiState.baseModels.some((bm) => bm.name === uiState.baseModel)
+    ) {
+      uiState.baseModel = "";
+      corrected = true;
+    }
+    if (corrected) {
+      saveBrowseState({ scrollTop: 0, loadedPages: 1 });
+    }
     renderFilterChipsAndFolders();
     await fetchLorasPage(false);
+    uiState.loadedPages = 1;
+    if (!corrected && targetPages > 1 && uiState.totalPages > 1) {
+      const limit = Math.min(targetPages, uiState.totalPages);
+      for (let p = 2; p <= limit; p++) {
+        uiState.page = p;
+        await fetchLorasPage(true);
+        uiState.loadedPages = p;
+      }
+    }
     renderLoraGrid();
+    if (!corrected && restoreScrollTop > 0) {
+      const modalBody = document.getElementById("st_chatu8_lm_modal_body");
+      if (modalBody) {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            modalBody.scrollTop = restoreScrollTop;
+          });
+        });
+      }
+    }
   } catch (err) {
     uiState.errorText = err.message;
   } finally {
@@ -1459,6 +2071,8 @@ async function loadMoreModalLoras() {
   }
   try {
     await fetchLorasPage(true);
+    uiState.loadedPages = Math.min(4, uiState.page);
+    saveBrowseState({ loadedPages: uiState.loadedPages });
     renderLoraGrid();
   } catch (err) {
     notifyToast(`加载更多失败: ${err.message}`, "error");
@@ -1577,15 +2191,20 @@ function renderLoraGrid() {
     const card = document.createElement("div");
     card.className = `st-chatu8-lm-card ${mounted ? "is-mounted" : ""}`;
     card.dataset.loraFullName = fullName;
+    const isVideo = Boolean(item.preview_url && isVideoPreviewUrl(item.preview_url));
+
+    let mediaHtml = `<div class="st-chatu8-lm-card-placeholder"><i class="fa-solid fa-image"></i></div>`;
+    if (item.preview_url) {
+      mediaHtml = isVideo
+        ? `<video class="st-chatu8-lm-card-video" muted loop autoplay playsinline webkit-playsinline preload="metadata" aria-label="${escapeHtml(displayTitle)}"></video>`
+        : `<img class="st-chatu8-lm-card-img" loading="lazy" alt="${escapeHtml(displayTitle)}">`;
+    }
 
     card.innerHTML = `
       <div class="st-chatu8-lm-card-media ${uiState.blurNsfw && isNsfw ? "is-nsfw-blur" : ""}">
-        ${
-          item.preview_url
-            ? `<img class="st-chatu8-lm-card-img" loading="lazy" alt="${escapeHtml(displayTitle)}">`
-            : `<div class="st-chatu8-lm-card-placeholder"><i class="fa-solid fa-image"></i></div>`
-        }
+        ${mediaHtml}
         <span class="st-chatu8-lm-base-badge">${escapeHtml(item.base_model || "Unknown")}</span>
+        ${isVideo ? '<span class="st-chatu8-lm-video-flag" title="视频预览"><i class="fa-solid fa-film"></i></span>' : ""}
         <span class="st-chatu8-lm-mounted-flag" style="${mounted ? "display:inline-flex" : "display:none"}">
           <i class="fa-solid fa-check"></i> 已挂载
         </span>
@@ -1607,9 +2226,12 @@ function renderLoraGrid() {
       </div>
     `;
 
-    const imgEl = card.querySelector(".st-chatu8-lm-card-img");
-    if (imgEl && item.preview_url) {
-      hydratePreviewImage(imgEl, item.preview_url);
+    const mediaEl = card.querySelector(".st-chatu8-lm-card-img, .st-chatu8-lm-card-video");
+    if (mediaEl && item.preview_url) {
+      hydratePreviewMedia(mediaEl, item, {
+        className: "st-chatu8-lm-card-video",
+        isDetail: false,
+      });
     }
 
     card.querySelector(".st-chatu8-lm-card-media").addEventListener("click", () => openDetailSheet(item));
@@ -1654,6 +2276,14 @@ function openDetailSheet(item) {
   const hasWorkflowNodes = Boolean(workflowObj && findLoraManagerNodes(workflowObj).length > 0);
   const autoTrigger = getAutoAppendTriggersSetting();
 
+  const isDetailVideo = Boolean(item.preview_url && isVideoPreviewUrl(item.preview_url));
+  let detailMediaHtml = `<div class="st-chatu8-lm-card-placeholder"><i class="fa-solid fa-image"></i></div>`;
+  if (item.preview_url) {
+    detailMediaHtml = isDetailVideo
+      ? `<video class="st-chatu8-lm-detail-video" muted loop autoplay controls playsinline webkit-playsinline preload="metadata" aria-label="${escapeHtml(displayTitle)}"></video>`
+      : `<img class="st-chatu8-lm-detail-img" alt="${escapeHtml(displayTitle)}">`;
+  }
+
   box.innerHTML = `
     <div class="st-chatu8-lm-sheet-handle"></div>
     <div class="st-chatu8-lm-sheet-header">
@@ -1663,11 +2293,7 @@ function openDetailSheet(item) {
     <div class="st-chatu8-lm-sheet-scroll">
       <div class="st-chatu8-lm-detail-top">
         <div class="st-chatu8-lm-detail-media">
-          ${
-            item.preview_url
-              ? `<img class="st-chatu8-lm-detail-img" alt="${escapeHtml(displayTitle)}">`
-              : `<div class="st-chatu8-lm-card-placeholder"><i class="fa-solid fa-image"></i></div>`
-          }
+          ${detailMediaHtml}
         </div>
         <div class="st-chatu8-lm-detail-info">
           <div><strong>文件名：</strong><code>${escapeHtml(fullName)}</code></div>
@@ -1749,9 +2375,12 @@ function openDetailSheet(item) {
     </div>
   `;
 
-  const imgEl = box.querySelector(".st-chatu8-lm-detail-img");
-  if (imgEl && item.preview_url) {
-    hydratePreviewImage(imgEl, item.preview_url);
+  const detailMediaEl = box.querySelector(".st-chatu8-lm-detail-img, .st-chatu8-lm-detail-video");
+  if (detailMediaEl && item.preview_url) {
+    hydratePreviewMedia(detailMediaEl, item, {
+      className: "st-chatu8-lm-detail-video",
+      isDetail: true,
+    });
   }
 
   box.querySelector("#st_chatu8_lm_sheet_close").addEventListener("click", closeDetailSheet);
