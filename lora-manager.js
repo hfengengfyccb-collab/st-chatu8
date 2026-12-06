@@ -20,10 +20,10 @@ const BROWSE_STATE_STORAGE_KEY = "st_chatu8_lm_browse_state_v1";
 const IDB_PREVIEW_DB_NAME = "st-chatu8-lm-preview-cache";
 const IDB_PREVIEW_DB_VERSION = 1;
 const IDB_PREVIEW_STORE_NAME = "previews";
-const IDB_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const IDB_MAX_VIDEO_BYTES = 8 * 1024 * 1024;
-const IDB_MAX_ENTRIES = 400;
-const IDB_MAX_TOTAL_BYTES = 120 * 1024 * 1024;
+const IDB_MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+const IDB_MAX_VIDEO_BYTES = 20 * 1024 * 1024;
+const IDB_MAX_ENTRIES = 1000;
+const IDB_MAX_TOTAL_BYTES = 300 * 1024 * 1024;
 
 // -------------------- 纯工具与节点读写逻辑（无 DOM 依赖，可独立单测） --------------------
 
@@ -419,7 +419,7 @@ export function buildPreviewCacheKey(previewUrl, modified = "") {
 export function normalizeBrowseState(raw) {
   const obj = raw && typeof raw === "object" ? raw : {};
   const rawPages = Number(obj.loadedPages);
-  const loadedPages = Number.isFinite(rawPages) ? Math.min(4, Math.max(1, Math.floor(rawPages))) : 1;
+  const loadedPages = Number.isFinite(rawPages) ? Math.min(10, Math.max(1, Math.floor(rawPages))) : 1;
   const rawScroll = Number(obj.scrollTop);
   const scrollTop = Number.isFinite(rawScroll) && rawScroll > 0 ? Math.round(rawScroll) : 0;
   const rawUpdated = Number(obj.updatedAt);
@@ -792,7 +792,7 @@ function saveBrowseState(options = {}) {
     snapshot.scrollTop = Math.max(0, Math.round(options.scrollTop));
   }
   if (typeof options.loadedPages === "number") {
-    snapshot.loadedPages = Math.min(4, Math.max(1, Math.floor(options.loadedPages)));
+    snapshot.loadedPages = Math.min(10, Math.max(1, Math.floor(options.loadedPages)));
   }
   uiState.savedScrollTop = snapshot.scrollTop;
   uiState.loadedPages = snapshot.loadedPages;
@@ -1081,7 +1081,7 @@ function createVideoPreviewElement(className, altTitle = "", withControls = fals
 }
 
 function attachMediaSource(mediaEl, srcUrl, mimeType = "", className = "", isDetail = false) {
-  if (!mediaEl || !mediaEl.isConnected) return;
+  if (!mediaEl) return;
   const isVideoBlob = typeof mimeType === "string" && mimeType.toLowerCase().startsWith("video/");
   let targetEl = mediaEl;
 
@@ -2064,6 +2064,7 @@ async function reloadModalLoras(forceMeta = false, options = {}) {
 
 async function loadMoreModalLoras() {
   uiState.loadingMore = true;
+  const prevCount = uiState.items.length;
   const btn = document.getElementById("st_chatu8_lm_load_more_btn");
   if (btn) {
     btn.disabled = true;
@@ -2071,9 +2072,9 @@ async function loadMoreModalLoras() {
   }
   try {
     await fetchLorasPage(true);
-    uiState.loadedPages = Math.min(4, uiState.page);
+    uiState.loadedPages = Math.min(10, uiState.page);
     saveBrowseState({ loadedPages: uiState.loadedPages });
-    renderLoraGrid();
+    renderLoraGrid(prevCount);
   } catch (err) {
     notifyToast(`加载更多失败: ${err.message}`, "error");
   } finally {
@@ -2170,15 +2171,18 @@ function updateGridMountedBadges() {
   });
 }
 
-function renderLoraGrid() {
+function renderLoraGrid(startIndex = 0) {
   const grid = document.getElementById("st_chatu8_lm_grid");
   if (!grid) return;
-  grid.innerHTML = "";
+  const fromIdx = Math.max(0, Number(startIndex) || 0);
+  if (fromIdx === 0) {
+    grid.innerHTML = "";
+  }
 
   const mountedSet = getCurrentTargetMountedSet();
   const hasWorkflowNodes = Boolean(uiState.parsedWorkflowCache && findLoraManagerNodes(uiState.parsedWorkflowCache).length > 0);
 
-  uiState.items.forEach((item) => {
+  uiState.items.slice(fromIdx).forEach((item) => {
     const fullName = buildLoraItemTargetName(item);
     const displayTitle = item.model_name || item.file_name || fullName;
     const tips = parseUsageTips(item.usage_tips);
@@ -2226,6 +2230,8 @@ function renderLoraGrid() {
       </div>
     `;
 
+    grid.appendChild(card);
+
     const mediaEl = card.querySelector(".st-chatu8-lm-card-img, .st-chatu8-lm-card-video");
     if (mediaEl && item.preview_url) {
       hydratePreviewMedia(mediaEl, item, {
@@ -2251,8 +2257,6 @@ function renderLoraGrid() {
         copyTextToClipboard(`<lora:${fullName}:${defaultStrength}>`);
       }
     });
-
-    grid.appendChild(card);
   });
 }
 

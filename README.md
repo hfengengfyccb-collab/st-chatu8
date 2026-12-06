@@ -16,7 +16,7 @@
 | **ComfyUI 端点认证** | 无独立认证头注入配置，公网反代加鉴权后 API、预览图等请求会受阻 | 新增 `comfyui_auth`（支持 `用户名:密码` 自动 Basic、`Bearer`/原始 Token、或完整头值），全局 `chatu8FetchWithComfyAuth` 自动为所有发往 ComfyUI 的 API 与媒体请求注入 `Authorization` 头 |
 | **ComfyUI LoRA 管理** | 仅支持固定正面提示词拼接 `<lora:...>` 或 WeiLin 节点语法，无 LoraManager 节点识别 | 原生支持 `Lora Loader (LoraManager)`、`Lora Stacker (LoraManager)`、`LoRA Text Loader (LoraManager)`：独立面板可启停、调 Model/CLIP 权重、排序、删除，**保留旧版 WeiLin 自动兼容回退** |
 | **动态 LoRA 自动路由** | 通过提示词文本替换/WeiLin 标签传递，不会同步写入 LoraManager 结构体 | 生图时自动解析正面提示词中的 `<lora:...>`，清理解析后的 CLIP 文本，并将激活 LoRA 安全合并写入目标 LoraManager 节点的 `inputs.loras.__value__` 与 `inputs.text` |
-| **手机端 LoRA 库与缓存** | 依赖电脑端网页操作或简单下拉框，无 `/api/lm/*` 移动端浏览与持久化缓存 | 弹窗直连 `/api/lm/*` 接口（携带认证头），支持搜索/底模/文件夹/收藏/NSFW 模糊与一键投送工作流；**自动将触发词写入固定正面提示词（可关闭）**；支持 `.mp4`/视频预览播放；**IndexedDB 持久预览缓存（LRU 上限 400 条 / 120MB，支持手动清理）**；**记住上次浏览目录、底模、排序、已加载页数与滚动位置** |
+| **手机端 LoRA 库与缓存** | 依赖电脑端网页操作或简单下拉框，无 `/api/lm/*` 移动端浏览与持久化缓存 | 弹窗直连 `/api/lm/*` 接口（携带认证头），支持搜索/底模/文件夹/收藏/NSFW 模糊与一键投送工作流；**自动将触发词写入固定正面提示词（可关闭）**；支持 `.mp4`/视频预览播放；**IndexedDB 持久预览缓存（LRU 上限 1000 条 / 300MB，支持手动清理）**；**记住上次浏览目录、底模、排序、已加载页数与滚动位置** |
 | **工作流可视化调参** | 仅提供节点连线图 (`节点图`)，手机端拖拽连线、改滑块较繁琐 | 新增 **SD-WebUI 风格「参数可视化」** (`workflow-webui.js`)：自动归类工作流为 6 大可折叠卡片，适配手机全屏滑动与触控滑块；`-1` 种子提交时自动随机化；支持 `%steps%` 等占位符联动或转为固定值；与 LoRA 库弹窗实时同步，可随时切回原版节点图 |
 | **插件更新检测机制** | 单一监控上游版本号并从上游拉取，直接更新会覆盖 Fork 魔改 | **双源更新检测**：同时监控上游 `manifest.json` 版本号与本 Fork `main` 最新提交；若上游已发新版但 Fork 尚未同步，弹窗提醒等待并**拦截更新**防覆盖；若上游未改版本号而 Fork 有新提交，自动提示并直接从本 Fork 仓库拉取更新 |
 | **代码架构维护性** | 所有新增逻辑集中在单文件或原版结构中 | 保持对 `index.js` 最小化 hook，新功能独立拆分为 [lora-manager.js](lora-manager.js)、[workflow-webui.js](workflow-webui.js) 及独立 CSS，降低同步上游冲突 |
