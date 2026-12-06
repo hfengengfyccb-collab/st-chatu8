@@ -10,6 +10,8 @@ import {
   readNodeLoras,
   writeNodeLoras,
   normalizeLoraNameForManager,
+  getLoraDisplayName,
+  hydrateMountedRowThumb,
   openLoraManagerModal,
 } from "./lora-manager.js";
 
@@ -1894,10 +1896,11 @@ function renderLoraBody(container, nodes, analysis) {
     actionsRow.appendChild(allOffBtn);
     container.appendChild(actionsRow);
 
-    // LoraManager LoRA 条目卡片列表（对应图3）
+    // LoraManager LoRA 条目卡片列表（左缩略图 + 右侧上下两行）
     const entries = readNodeLoras(activeLmNode.rawNode);
     const listWrap = document.createElement("div");
     listWrap.className = "st-chatu8-wfui-lora-list";
+    container.appendChild(listWrap);
 
     if (entries.length === 0) {
       const empty = document.createElement("div");
@@ -1908,9 +1911,26 @@ function renderLoraBody(container, nodes, analysis) {
       entries.forEach((entry, idx) => {
         const card = document.createElement("div");
         card.className = `st-chatu8-wfui-lora-item${entry.active === false ? " is-inactive" : ""}`;
+        const displayName = getLoraDisplayName(entry.name) || entry.name;
 
         const topRow = document.createElement("div");
         topRow.className = "st-chatu8-wfui-lora-item-top";
+
+        const thumbWrap = document.createElement("div");
+        thumbWrap.className = "st-chatu8-lm-node-thumb";
+        thumbWrap.title = entry.name;
+        thumbWrap.innerHTML = `<div class="st-chatu8-lm-node-thumb-placeholder"><i class="fa-solid fa-image"></i></div>`;
+
+        const mainCol = document.createElement("div");
+        mainCol.className = "st-chatu8-wfui-lora-main";
+
+        const nameEl = document.createElement("div");
+        nameEl.className = "st-chatu8-wfui-lora-name";
+        nameEl.textContent = displayName;
+        nameEl.title = entry.name;
+
+        const controlsRow = document.createElement("div");
+        controlsRow.className = "st-chatu8-wfui-lora-controls";
 
         const toggleLbl = document.createElement("label");
         toggleLbl.className = "st-chatu8-wfui-switch is-sm";
@@ -1929,10 +1949,8 @@ function renderLoraBody(container, nodes, analysis) {
           updateModalFooterState();
         });
 
-        const nameEl = document.createElement("span");
-        nameEl.className = "st-chatu8-wfui-lora-name";
-        nameEl.textContent = entry.name;
-        nameEl.title = entry.name;
+        const rightActions = document.createElement("div");
+        rightActions.className = "st-chatu8-wfui-lora-right-actions";
 
         const clipBtn = document.createElement("button");
         clipBtn.type = "button";
@@ -1962,10 +1980,15 @@ function renderLoraBody(container, nodes, analysis) {
           updateModalFooterState();
         });
 
-        topRow.appendChild(toggleLbl);
-        topRow.appendChild(nameEl);
-        topRow.appendChild(clipBtn);
-        topRow.appendChild(removeBtn);
+        rightActions.appendChild(clipBtn);
+        rightActions.appendChild(removeBtn);
+        controlsRow.appendChild(toggleLbl);
+        controlsRow.appendChild(rightActions);
+        mainCol.appendChild(nameEl);
+        mainCol.appendChild(controlsRow);
+
+        topRow.appendChild(thumbWrap);
+        topRow.appendChild(mainCol);
         card.appendChild(topRow);
 
         const buildLoraWeightRow = (weightKey, labelTag) => {
@@ -2041,10 +2064,9 @@ function renderLoraBody(container, nodes, analysis) {
         }
 
         listWrap.appendChild(card);
+        hydrateMountedRowThumb(thumbWrap, entry.name, displayName);
       });
     }
-
-    container.appendChild(listWrap);
   }
 
   // 原生 ComfyUI LoRA 节点（如 LoraLoaderModelOnly / LoraLoader）

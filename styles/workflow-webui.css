@@ -609,19 +609,45 @@
 
 .st-chatu8-wfui-lora-item-top {
     display: flex;
-    align-items: center;
-    gap: 8px;
+    align-items: flex-start;
+    gap: 10px;
     min-width: 0;
 }
 
-.st-chatu8-wfui-lora-name {
+.st-chatu8-wfui-lora-main {
     flex: 1 1 auto;
     min-width: 0;
-    font-size: 0.84rem;
-    font-weight: 500;
+    min-height: 64px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.st-chatu8-wfui-lora-name {
+    font-size: 0.88rem;
+    font-weight: 600;
     color: var(--st-chatu8-text-primary, #e4e7f2);
-    word-break: break-all;
     line-height: 1.3;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+}
+
+.st-chatu8-wfui-lora-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.st-chatu8-wfui-lora-right-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
 }
 
 .st-chatu8-wfui-clip-chip {

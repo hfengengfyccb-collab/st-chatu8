@@ -42,6 +42,13 @@ function getLoraBasenameLower(name) {
   return idx >= 0 ? norm.slice(idx + 1) : norm;
 }
 
+export function getLoraDisplayName(rawName) {
+  const norm = normalizeLoraNameForManager(rawName);
+  if (!norm) return "";
+  const idx = norm.lastIndexOf("/");
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
 function roundWeight(value, fallback = 1) {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
@@ -587,6 +594,8 @@ let uiState = {
     allValidFolders: new Set(),
   },
   folderCoverCache: new Map(),
+  loraMetaIndex: new Map(),
+  loraMetaLoadedForUrl: "",
   metaLoadedForUrl: "",
   activeDetailItem: null,
   drawerOpen: false,
@@ -600,6 +609,7 @@ let searchDebounceTimer = null;
 let scrollSaveTimer = null;
 let idbDbPromise = null;
 let idbCleanupRunning = false;
+let loraMetaFetchPromise = null;
 
 function notifyToast(msg, type = "info") {
   try {
@@ -890,6 +900,7 @@ async function fetchLorasPage(append = false) {
 
   const data = await fetchLmJson(`/api/lm/loras/list?${params.toString()}`);
   const incoming = Array.isArray(data?.items) ? data.items : [];
+  indexLoraMetaItems(incoming);
   const filteredIncoming = incoming.filter((item) => !isExcludedVideoItem(item));
   const filteredOut = incoming.length - filteredIncoming.length;
   if (!append) {
@@ -1366,6 +1377,113 @@ function fallbackCopy(text) {
   ta.remove();
 }
 
+// -------------------- 已挂载 LoRA 元数据索引（用于节点列表缩略图） --------------------
+
+function indexLoraMetaItems(items) {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const fullKey = buildLoraItemTargetName(item).toLowerCase();
+    if (fullKey) {
+      uiState.loraMetaIndex.set(fullKey, item);
+    }
+    const baseKey = getLoraBasenameLower(fullKey || item.file_name || "");
+    if (baseKey && !uiState.loraMetaIndex.has(`base::${baseKey}`)) {
+      uiState.loraMetaIndex.set(`base::${baseKey}`, item);
+    }
+  }
+}
+
+function lookupMountedLoraMeta(entryName) {
+  const fullKey = normalizeLoraNameForManager(entryName).toLowerCase();
+  if (!fullKey) return null;
+  if (uiState.loraMetaIndex.has(fullKey)) {
+    return uiState.loraMetaIndex.get(fullKey);
+  }
+  const baseKey = getLoraBasenameLower(fullKey);
+  if (baseKey && uiState.loraMetaIndex.has(`base::${baseKey}`)) {
+    return uiState.loraMetaIndex.get(`base::${baseKey}`);
+  }
+  return null;
+}
+
+async function resolveMountedLoraMeta(entryName) {
+  const cached = lookupMountedLoraMeta(entryName);
+  if (cached) return cached;
+
+  const baseUrl = getNormalizedComfyUrl();
+  if (uiState.loraMetaLoadedForUrl !== baseUrl) {
+    if (!loraMetaFetchPromise) {
+      loraMetaFetchPromise = (async () => {
+        try {
+          const data = await fetchLmJson("/api/lm/loras/list?page=1&page_size=200&sort_by=name:asc");
+          indexLoraMetaItems(data?.items || []);
+          uiState.loraMetaLoadedForUrl = baseUrl;
+        } catch {
+          // ignore silent lookup errors when ComfyUI is offline
+        } finally {
+          loraMetaFetchPromise = null;
+        }
+      })();
+    }
+    await loraMetaFetchPromise;
+    const afterFull = lookupMountedLoraMeta(entryName);
+    if (afterFull) return afterFull;
+  }
+
+  // 若总数超过 200 未命中前页，按文件名精准检索兜底
+  const baseName = getLoraDisplayName(entryName);
+  if (!baseName) return null;
+  try {
+    const params = new URLSearchParams();
+    params.set("page", "1");
+    params.set("page_size", "5");
+    params.set("search", baseName);
+    params.set("fuzzy_search", "false");
+    const data = await fetchLmJson(`/api/lm/loras/list?${params.toString()}`);
+    indexLoraMetaItems(data?.items || []);
+    return lookupMountedLoraMeta(entryName);
+  } catch {
+    return null;
+  }
+}
+
+export function hydrateMountedRowThumb(thumbWrap, entryName, displayName) {
+  if (!thumbWrap || !thumbWrap.isConnected) return;
+  const applyMeta = (meta) => {
+    if (!meta?.preview_url || !thumbWrap.isConnected) return;
+    const isVid = isVideoPreviewUrl(meta.preview_url);
+    const mediaEl = isVid
+      ? createVideoPreviewElement("st-chatu8-lm-node-thumb-video", displayName, false)
+      : document.createElement("img");
+    if (!isVid) {
+      mediaEl.className = "st-chatu8-lm-node-thumb-img";
+      mediaEl.loading = "lazy";
+      mediaEl.alt = displayName;
+    }
+    thumbWrap.innerHTML = "";
+    thumbWrap.appendChild(mediaEl);
+    hydratePreviewMedia(mediaEl, meta, {
+      className: "st-chatu8-lm-node-thumb-video",
+      isDetail: false,
+    });
+  };
+
+  const immediate = lookupMountedLoraMeta(entryName);
+  if (immediate) {
+    applyMeta(immediate);
+    return;
+  }
+
+  resolveMountedLoraMeta(entryName)
+    .then((meta) => {
+      if (meta) applyMeta(meta);
+    })
+    .catch(() => {});
+}
+
+// -------------------- 独立节点内 LoRA 列表渲染 --------------------
+
 function renderNodeLorasList(containerEl, workflowObj, nodeInfo, onAfterMutate) {
   containerEl.innerHTML = "";
   const loras = readNodeLoras(nodeInfo.rawNode);
@@ -1383,25 +1501,36 @@ function renderNodeLorasList(containerEl, workflowObj, nodeInfo, onAfterMutate) 
 
   const list = document.createElement("div");
   list.className = "st-chatu8-lm-node-list";
+  containerEl.appendChild(list);
 
   loras.forEach((entry, idx) => {
     const row = document.createElement("div");
     row.className = `st-chatu8-lm-node-item ${entry.active ? "" : "is-inactive"}`;
 
     const hasSeparateClip = entry.expanded || Math.abs(entry.strength - entry.clipStrength) > 0.001;
+    const displayName = getLoraDisplayName(entry.name) || entry.name;
 
     row.innerHTML = `
       <div class="st-chatu8-lm-node-item-top">
-        <label class="st-chatu8-lm-switch" title="启用/禁用此 LoRA">
-          <input type="checkbox" class="lm-entry-active" ${entry.active ? "checked" : ""}>
-          <span class="st-chatu8-lm-switch-slider"></span>
-        </label>
-        <div class="st-chatu8-lm-node-item-name" title="${escapeHtml(entry.name)}">${escapeHtml(entry.name)}</div>
-        <div class="st-chatu8-lm-node-item-actions">
-          <button type="button" class="st-chatu8-lm-mini-btn lm-entry-clip-toggle ${hasSeparateClip ? "is-active" : ""}" title="单独调节 CLIP 权重">CLIP</button>
-          <button type="button" class="st-chatu8-lm-mini-btn lm-entry-up" title="上移" ${idx === 0 ? "disabled" : ""}><i class="fa-solid fa-arrow-up"></i></button>
-          <button type="button" class="st-chatu8-lm-mini-btn lm-entry-down" title="下移" ${idx === loras.length - 1 ? "disabled" : ""}><i class="fa-solid fa-arrow-down"></i></button>
-          <button type="button" class="st-chatu8-lm-mini-btn danger lm-entry-remove" title="移除"><i class="fa-solid fa-trash"></i></button>
+        <div class="st-chatu8-lm-node-thumb" title="${escapeHtml(entry.name)}">
+          <div class="st-chatu8-lm-node-thumb-placeholder">
+            <i class="fa-solid fa-image"></i>
+          </div>
+        </div>
+        <div class="st-chatu8-lm-node-main">
+          <div class="st-chatu8-lm-node-item-name" title="${escapeHtml(entry.name)}">${escapeHtml(displayName)}</div>
+          <div class="st-chatu8-lm-node-item-controls">
+            <label class="st-chatu8-lm-switch" title="启用/禁用此 LoRA">
+              <input type="checkbox" class="lm-entry-active" ${entry.active ? "checked" : ""}>
+              <span class="st-chatu8-lm-switch-slider"></span>
+            </label>
+            <div class="st-chatu8-lm-node-item-actions">
+              <button type="button" class="st-chatu8-lm-mini-btn lm-entry-clip-toggle ${hasSeparateClip ? "is-active" : ""}" title="单独调节 CLIP 权重">CLIP</button>
+              <button type="button" class="st-chatu8-lm-mini-btn lm-entry-up" title="上移" ${idx === 0 ? "disabled" : ""}><i class="fa-solid fa-arrow-up"></i></button>
+              <button type="button" class="st-chatu8-lm-mini-btn lm-entry-down" title="下移" ${idx === loras.length - 1 ? "disabled" : ""}><i class="fa-solid fa-arrow-down"></i></button>
+              <button type="button" class="st-chatu8-lm-mini-btn danger lm-entry-remove" title="移除"><i class="fa-solid fa-trash"></i></button>
+            </div>
+          </div>
         </div>
       </div>
       <div class="st-chatu8-lm-weight-row">
@@ -1511,9 +1640,9 @@ function renderNodeLorasList(containerEl, workflowObj, nodeInfo, onAfterMutate) 
     });
 
     list.appendChild(row);
+    const thumbWrap = row.querySelector(".st-chatu8-lm-node-thumb");
+    hydrateMountedRowThumb(thumbWrap, entry.name, displayName);
   });
-
-  containerEl.appendChild(list);
 }
 
 // -------------------- 设置页独立管理面板 --------------------
