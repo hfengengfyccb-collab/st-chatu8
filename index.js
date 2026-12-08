@@ -117786,6 +117786,8 @@ async function initUI({ check_update: check_update2 }) {
   }
   initPromptReplaceControls(settingsModal);
   initPromptReplaceEditors(settingsModal, {
+    getSettings: () => extension_settings116[extensionName],
+    saveSettings: () => saveSettingsDebounced73(),
     showToast: (msg, type = "info") => {
       if (typeof toastr !== "undefined" && typeof toastr[type] === "function") {
         toastr[type](msg);

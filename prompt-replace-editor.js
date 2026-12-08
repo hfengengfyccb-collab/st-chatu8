@@ -351,6 +351,192 @@ export function createEmptyRuleForType(typeId) {
   };
 }
 
+// -------------------- LoRA 触发词三级分类（基础 / 外貌特征 / 服装配饰） --------------------
+
+const GENERIC_NON_TRIGGER_RE =
+  /^(?:1girl|1boy|2girls|2boys|solo|multiple girls|multiple boys|looking at viewer|simple background|white background|grey background|transparent background|masterpiece|best quality|amazing quality|very aesthetic|absurdres|highres|newest|official art|anime coloring|anime screencap)$/i;
+
+const OUTFIT_TAG_RE =
+  /\b(?:dress|sundress|minidress|shirt|undershirt|t-shirt|blouse|jacket|cropped jacket|open jacket|coat|overcoat|trench coat|cardigan|sweater|pullover|hoodie|hood|animal hood|vest|waistcoat|blazer|uniform|school uniform|serafuku|sailor collar|collar|skirt|pleated skirt|miniskirt|shorts|hotpants|pants|trousers|jeans|leggings|apron|maid apron|waist apron|suit|bodysuit|leotard|plugsuit|bikini|swimsuit|one-piece swimsuit|kimono|yukata|cheongsam|china dress|hanfu|hakama|maid|costume|alternate costume|outfit|attire|clothes|clothing|cape|capelet|cloak|poncho|shawl|scarf|neckerchief|sleeves|long sleeves|short sleeves|puffy sleeves|puffy long sleeves|puff sleeves|juliet sleeves|wide sleeves|detached sleeves|sleeveless|off[- ]shoulder|bare shoulders|clothing cutout|gloves|fingerless gloves|animal gloves|mittens|wrist cuffs|cuffs|arm warmers|thighhighs|thighhigh|stockings|pantyhose|tights|socks|kneehighs|legwear|asymmetrical legwear|leg warmers|striped leg warmers|bare legs|barefoot|boots|shoes|footwear|heels|high heels|low heels|mary janes|sandals|slippers|sneakers|loafers|ankle strap|hat|animal hat|cat hat|cap|beret|headdress|maid headdress|hairband|headband|hairclip|haiclip|hairpin|hair ornament|hair bow|sidelock bow|hair ribbon|circlet|crown|tiara|veil|choker|necklace|pendant|necktie|tie|bowtie|ribbon|chest ribbon|thigh ribbon|bow|belt|sash|armband|badge|brooch|emblem|logo|jewelry|earring|earrings|bracelet|anklet|ring|bell|ornament|tail ornament|frills|frilled|lace|ruffles|trim|gold trim|paw print|stuffed toy|plush|backpack|bag|handbag|umbrella|parasol|weapon|sword|gun|staff|wand|glasses|round eyewear|eyewear|sunglasses|goggles|mask|eyepatch)\b|\bstar\s*\(symbol\)|(?:^|_)(?:outfit|costume|dress|uniform|maid)(?:$|_)/i;
+
+const APPEARANCE_TAG_RE =
+  /\b(?:hair|long hair|very long hair|short hair|medium hair|absurdly long hair|wavy hair|curly hair|straight hair|spiky hair|messy hair|gradient hair|multicolored hair|two-tone hair|streaked hair|split-color hair|blonde hair|red hair|blue hair|pink hair|black hair|white hair|silver hair|grey hair|gray hair|brown hair|green hair|purple hair|orange hair|bangs|blunt bangs|parted bangs|swept bangs|hair between eyes|hair over one eye|ahoge|long ahoge|antenna hair|hair intakes|twintails|low twintails|ponytail|high ponytail|side ponytail|braid|braids|twin braids|low twin braids|french braid|sidelocks|bun|hair bun|double bun|ringlets|drill hair|eyes|red eyes|blue eyes|green eyes|brown eyes|yellow eyes|purple eyes|pink eyes|orange eyes|grey eyes|gray eyes|black eyes|white eyes|golden eyes|amber eyes|heterochromia|pupils|slit pupils|symbol-shaped pupils|eyelashes|eyebrows|thick eyebrows|fang|fangs|freckles|mole|mole under eye|blush|makeup|lipstick|scar|tattoo|ears|cat ears|wolf ears|fox ears|rabbit ears|bunny ears|dog ears|animal ears|pointy ears|elf ears|fin ears|whale fin ears|animal ear fluff|tail|cat tail|wolf tail|fox tail|dragon tail|demon tail|fish tail|whale tail|wings|angel wings|demon wings|bat wings|horns|demon horns|halo|fins|claws|breasts|small breasts|medium breasts|large breasts|huge breasts|flat chest|pale skin|dark skin|tan|tanned|colored skin|nails|purple nails|black nails|red nails|colored nails|tall|petite|muscular)\b/i;
+
+function splitTagsRespectingParens(str) {
+  const result = [];
+  let current = "";
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "(" || ch === "[") {
+      depth++;
+      current += ch;
+    } else if (ch === ")" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+    } else if ((ch === "," || ch === "，") && depth === 0) {
+      const t = current.trim();
+      if (t) result.push(t);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  const tail = current.trim();
+  if (tail) result.push(tail);
+  return result;
+}
+
+function isNaturalLanguageSentence(entry) {
+  const s = String(entry || "").trim();
+  if (s.length < 80) return false;
+  if (/\b(?:she|he|they)\s+(?:is|has|wears|wearing)\b/i.test(s)) return true;
+  if (/[.。]\s+[A-Z]/.test(s)) return true;
+  return false;
+}
+
+function classifySingleTag(tag) {
+  const clean = String(tag || "").trim();
+  if (!clean) return "ignore";
+  if (GENERIC_NON_TRIGGER_RE.test(clean)) return "ignore";
+
+  // 带显式权重如 (chibi:1.2) 或 @artist 属于基础/风格触发词
+  const strippedWeight = clean.replace(/^\(([^:()]+):[0-9.]+\)$/, "$1").trim();
+  if (/^@/.test(strippedWeight)) return "base";
+
+  // 服装优先于外貌（例如 hair ornament / hair bow / maid headdress / tail ornament 含 hair/tail 但实际是配饰服装）
+  if (OUTFIT_TAG_RE.test(strippedWeight)) return "outfit";
+  if (APPEARANCE_TAG_RE.test(strippedWeight)) return "appearance";
+  return "base";
+}
+
+function dedupeTagsCaseInsensitive(tags) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of tags) {
+    const t = String(raw || "").trim();
+    if (!t) continue;
+    const key = t.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+  }
+  return out;
+}
+
+export function classifyLoraTriggerWords(trainedWords) {
+  const entries = Array.isArray(trainedWords)
+    ? trainedWords.map((w) => String(w || "").trim()).filter(Boolean)
+    : [];
+
+  if (entries.length === 0) {
+    return { base: [], appearance: [], outfit: [], outfitGroups: [] };
+  }
+
+  const baseAll = [];
+  const parsedGroups = [];
+
+  for (const entry of entries) {
+    if (isNaturalLanguageSentence(entry)) {
+      const hasOutfit = OUTFIT_TAG_RE.test(entry);
+      const hasAppear = APPEARANCE_TAG_RE.test(entry);
+      parsedGroups.push({
+        base: [],
+        appearance: hasAppear && !hasOutfit ? [entry] : [],
+        outfit: hasOutfit ? [entry] : [],
+      });
+      continue;
+    }
+
+    const tags = splitTagsRespectingParens(entry);
+    const groupBase = [];
+    const groupAppearance = [];
+    const groupOutfit = [];
+
+    for (const tag of tags) {
+      const cls = classifySingleTag(tag);
+      if (cls === "base") groupBase.push(tag);
+      else if (cls === "appearance") groupAppearance.push(tag);
+      else if (cls === "outfit") groupOutfit.push(tag);
+    }
+
+    baseAll.push(...groupBase);
+    parsedGroups.push({
+      base: groupBase,
+      appearance: groupAppearance,
+      outfit: groupOutfit,
+    });
+  }
+
+  const base = dedupeTagsCaseInsensitive(baseAll);
+
+  // 多组服装（如 5 套衣服）时：
+  // 1) 外貌词：若多组都含外貌词，优先取“共识外貌词”（至少出现 2 次）加上最佳主组外貌，避免把多套异形皮肤（如狼耳+猫耳）混在一起；
+  // 2) 服装词：只取默认主组的那一套服装，避免把 5 套冲突服装全部堆进一条规则！
+  const groupsWithAppearance = parsedGroups.filter((g) => g.appearance.length > 0);
+  const groupsWithOutfit = parsedGroups.filter((g) => g.outfit.length > 0);
+
+  let appearance = [];
+  if (groupsWithAppearance.length === 1) {
+    appearance = dedupeTagsCaseInsensitive(groupsWithAppearance[0].appearance);
+  } else if (groupsWithAppearance.length > 1) {
+    const freq = new Map();
+    for (const g of groupsWithAppearance) {
+      const uniq = dedupeTagsCaseInsensitive(g.appearance);
+      for (const t of uniq) {
+        const k = t.toLowerCase();
+        freq.set(k, (freq.get(k) || 0) + 1);
+      }
+    }
+    // 选择与共识重叠度最高的组作为主外貌组
+    let primaryGroup = groupsWithAppearance[0];
+    let bestScore = -1;
+    for (const g of groupsWithAppearance) {
+      const score = dedupeTagsCaseInsensitive(g.appearance).reduce(
+        (sum, t) => sum + ((freq.get(t.toLowerCase()) || 0) >= 2 ? 2 : 0),
+        0
+      );
+      if (score > bestScore) {
+        bestScore = score;
+        primaryGroup = g;
+      }
+    }
+    const consensus = [];
+    for (const g of groupsWithAppearance) {
+      for (const t of g.appearance) {
+        if ((freq.get(t.toLowerCase()) || 0) >= 2) consensus.push(t);
+      }
+    }
+    appearance = dedupeTagsCaseInsensitive(
+      consensus.length > 0 ? [...consensus, ...primaryGroup.appearance] : primaryGroup.appearance
+    );
+  }
+
+  const outfitGroups = groupsWithOutfit.map((g) => dedupeTagsCaseInsensitive(g.outfit));
+  const outfit = outfitGroups.length > 0 ? outfitGroups[0] : [];
+
+  return { base, appearance, outfit, outfitGroups };
+}
+
+export function buildSelectedTriggerWords(classified, prefs = {}) {
+  if (!classified || typeof classified !== "object") return [];
+  const includeBase = prefs.base !== false;
+  const includeAppearance = Boolean(prefs.appearance);
+  const includeOutfit = Boolean(prefs.outfit);
+
+  const combined = [];
+  if (includeBase && Array.isArray(classified.base)) {
+    combined.push(...classified.base);
+  }
+  if (includeAppearance && Array.isArray(classified.appearance)) {
+    combined.push(...classified.appearance);
+  }
+  if (includeOutfit && Array.isArray(classified.outfit)) {
+    combined.push(...classified.outfit);
+  }
+  return dedupeTagsCaseInsensitive(combined);
+}
+
 export function applyAutoLoraCompletion(rule, loraRecord, options = {}) {
   if (!rule || rule.kind !== "lora_route" || !loraRecord) return rule;
   const targetName = normalizeLoraNameForManager(loraRecord.targetName || loraRecord.name || "");
@@ -366,30 +552,28 @@ export function applyAutoLoraCompletion(rule, loraRecord, options = {}) {
     rule.separateClip = Math.abs(nextStrength - nextClip) > 0.001;
   }
 
-  const trainedWords = Array.isArray(loraRecord.trainedWords)
-    ? loraRecord.trainedWords.map((w) => String(w || "").trim()).filter(Boolean)
-    : [];
+  const fillPrefs = {
+    base: options.fillPrefs?.base !== false,
+    appearance: Boolean(options.fillPrefs?.appearance),
+    outfit: Boolean(options.fillPrefs?.outfit),
+  };
+
+  const classified = classifyLoraTriggerWords(loraRecord.trainedWords);
+  const selectedWords = buildSelectedTriggerWords(classified, fillPrefs);
+  rule._lastMatchedRecord = loraRecord;
+  rule._lastClassified = classified;
 
   if (options.forceTriggers || !String(rule.extraPrompt || "").trim() || rule.autoFilledTriggers) {
-    if (trainedWords.length > 0) {
-      rule.extraPrompt = trainedWords.join(", ");
+    if (selectedWords.length > 0) {
+      rule.extraPrompt = selectedWords.join(", ");
       rule.autoFilledTriggers = true;
-    } else if (rule.autoFilledTriggers) {
+    } else if (options.forceTriggers || rule.autoFilledTriggers) {
       rule.extraPrompt = "";
-      rule.autoFilledTriggers = false;
+      rule.autoFilledTriggers = true;
     }
   }
 
-  if (!String(rule.trigger || "").trim()) {
-    const suggestedTrigger =
-      getLoraDisplayName(targetName) ||
-      trainedWords[0] ||
-      "";
-    if (suggestedTrigger) {
-      rule.trigger = suggestedTrigger;
-    }
-  }
-
+  // 不自动填入左侧触发词（文生图提示词里不会出现 LoRA 文件名，由用户自行输入提示词中出现的角色名）
   return rule;
 }
 
@@ -398,8 +582,40 @@ export function applyAutoLoraCompletion(rule, loraRecord, options = {}) {
 const mountedEditors = new Map();
 let globalSyncBound = false;
 let moduleCtx = {
+  getSettings: null,
+  saveSettings: null,
   showToast: null,
 };
+
+function getSettingsSafe() {
+  try {
+    return (typeof moduleCtx.getSettings === "function" && moduleCtx.getSettings()) || {};
+  } catch {
+    return {};
+  }
+}
+
+export function getAutoFillTriggerPrefs() {
+  const settings = getSettingsSafe();
+  return {
+    base: settings.pre_auto_fill_base_triggers !== false,
+    appearance: Boolean(settings.pre_auto_fill_appearance_triggers),
+    outfit: Boolean(settings.pre_auto_fill_outfit_triggers),
+  };
+}
+
+function setAutoFillTriggerPref(key, enabled) {
+  const settings = getSettingsSafe();
+  const fieldMap = {
+    base: "pre_auto_fill_base_triggers",
+    appearance: "pre_auto_fill_appearance_triggers",
+    outfit: "pre_auto_fill_outfit_triggers",
+  };
+  const settingKey = fieldMap[key];
+  if (!settingKey) return;
+  settings[settingKey] = Boolean(enabled);
+  moduleCtx.saveSettings?.();
+}
 
 function notifyToast(msg, type = "info") {
   try {
@@ -594,6 +810,7 @@ class PromptReplaceVisualEditor {
       applyAutoLoraCompletion(newRule, prefillLora, {
         applyRecommendedWeight: true,
         forceTriggers: true,
+        fillPrefs: getAutoFillTriggerPrefs(),
       });
     }
     this.rules.push(newRule);
@@ -668,7 +885,31 @@ class PromptReplaceVisualEditor {
         </div>
       </div>
 
-      ${activeMeta.isLoraRoute ? `<div class="st-chatu8-pre-lm-target"></div>` : ""}
+      ${
+        activeMeta.isLoraRoute
+          ? (() => {
+              const prefs = getAutoFillTriggerPrefs();
+              return `
+                <div class="st-chatu8-pre-autofill-bar" role="group" aria-label="LoRA 触发词自动填入层级">
+                  <span class="st-chatu8-pre-autofill-title"><i class="fa-solid fa-key"></i> 自动填入：</span>
+                  <label class="st-chatu8-pre-autofill-pill ${prefs.base ? "is-checked" : ""}" title="最基础的角色名 / 画风触发词（默认开启）">
+                    <input type="checkbox" data-pref-key="base" ${prefs.base ? "checked" : ""}>
+                    <span>基础触发词</span>
+                  </label>
+                  <label class="st-chatu8-pre-autofill-pill ${prefs.appearance ? "is-checked" : ""}" title="发型、发色、瞳色、兽耳、尾巴等角色外貌特征触发词">
+                    <input type="checkbox" data-pref-key="appearance" ${prefs.appearance ? "checked" : ""}>
+                    <span>外貌特征词</span>
+                  </label>
+                  <label class="st-chatu8-pre-autofill-pill ${prefs.outfit ? "is-checked" : ""}" title="默认服装、配饰、鞋袜等穿搭触发词">
+                    <input type="checkbox" data-pref-key="outfit" ${prefs.outfit ? "checked" : ""}>
+                    <span>服装触发词</span>
+                  </label>
+                </div>
+                <div class="st-chatu8-pre-lm-target"></div>
+              `;
+            })()
+          : ""
+      }
 
       <div class="st-chatu8-pre-list"></div>
 
@@ -703,8 +944,53 @@ class PromptReplaceVisualEditor {
         pickerTitle: "选择要添加为动态路由规则的 LoRA",
         onPick: (picked) => {
           this.addNewRule(picked);
-          notifyToast(`已添加 LoRA 路由：${picked.displayName || picked.name}`, "success");
+          const prefs = getAutoFillTriggerPrefs();
+          const classified = classifyLoraTriggerWords(picked.trainedWords);
+          const selected = buildSelectedTriggerWords(classified, prefs);
+          if (selected.length > 0) {
+            notifyToast(`已添加路由 ${picked.displayName || picked.name}，已填入 ${selected.length} 个触发词，请填写左侧角色名`, "success");
+          } else if (classified.appearance.length > 0 || classified.outfit.length > 0) {
+            notifyToast(`已添加路由 ${picked.displayName || picked.name}（无基础角色词，可勾选上方外貌/服装词自动填入）`, "info");
+          } else {
+            notifyToast(`已添加路由 ${picked.displayName || picked.name}，请填写左侧角色名`, "success");
+          }
         },
+      });
+    });
+
+    // 绑定「自动填入触发词层级」开关
+    this.root.querySelectorAll(".st-chatu8-pre-autofill-pill input[type='checkbox']").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const key = chk.dataset.prefKey;
+        setAutoFillTriggerPref(key, chk.checked);
+        chk.closest(".st-chatu8-pre-autofill-pill")?.classList.toggle("is-checked", chk.checked);
+
+        const nextPrefs = getAutoFillTriggerPrefs();
+        let updatedAny = false;
+        this.rules.forEach((r) => {
+          if (r.kind === "lora_route" && r.autoFilledTriggers && r._lastMatchedRecord) {
+            applyAutoLoraCompletion(r, r._lastMatchedRecord, {
+              applyRecommendedWeight: false,
+              forceTriggers: true,
+              fillPrefs: nextPrefs,
+            });
+            updatedAny = true;
+          }
+        });
+        if (updatedAny) {
+          this.commitRulesToTextarea({ refreshTabs: false });
+          this.render();
+        }
+        // 同步其他 tab 里的勾选状态
+        mountedEditors.forEach((ed) => {
+          if (ed !== this && ed.activeType === "lora_route") {
+            ed.root.querySelectorAll(".st-chatu8-pre-autofill-pill input[type='checkbox']").forEach((otherChk) => {
+              const ok = otherChk.dataset.prefKey;
+              otherChk.checked = Boolean(nextPrefs[ok]);
+              otherChk.closest(".st-chatu8-pre-autofill-pill")?.classList.toggle("is-checked", otherChk.checked);
+            });
+          }
+        });
       });
     });
 
@@ -925,7 +1211,7 @@ class PromptReplaceVisualEditor {
             type="text"
             class="st-chatu8-pre-input st-chatu8-pre-trigger-input"
             value="${escapeHtml(rule.trigger)}"
-            placeholder="例如：沈幼楚 或 nsfw|坐姿"
+            placeholder="提示词中出现的角色名"
             autocomplete="off"
           />
         </div>
@@ -936,7 +1222,7 @@ class PromptReplaceVisualEditor {
             type="text"
             class="st-chatu8-pre-input st-chatu8-pre-extra-input"
             value="${escapeHtml(rule.extraPrompt || "")}"
-            placeholder="选中 LoRA 后自动填入 trainedWords"
+            placeholder="按上方开关自动填入触发词"
             autocomplete="off"
           />
         </div>
@@ -1069,10 +1355,12 @@ class PromptReplaceVisualEditor {
     };
 
     const applyPickedRecord = (record, opts = {}) => {
-      if (!record) return;
+      if (!record) return { selectedCount: 0, classified: { base: [], appearance: [], outfit: [] } };
+      const fillPrefs = getAutoFillTriggerPrefs();
       applyAutoLoraCompletion(rule, record, {
         applyRecommendedWeight: opts.applyRecommendedWeight !== false,
         forceTriggers: Boolean(opts.forceTriggers),
+        fillPrefs,
       });
       loraNameInput.value = rule.loraName;
       triggerInput.value = rule.trigger;
@@ -1080,6 +1368,9 @@ class PromptReplaceVisualEditor {
       syncWeightInputs();
       refreshThumb();
       this.commitRulesToTextarea();
+      const classified = rule._lastClassified || classifyLoraTriggerWords(record.trainedWords);
+      const selectedCount = buildSelectedTriggerWords(classified, fillPrefs).length;
+      return { selectedCount, classified };
     };
 
     if (displayName) {
@@ -1123,13 +1414,17 @@ class PromptReplaceVisualEditor {
         itemBtn.addEventListener("mousedown", (e) => {
           e.preventDefault();
           hideSuggest();
-          applyPickedRecord(rec, { applyRecommendedWeight: true, forceTriggers: true });
-          notifyToast(
-            rec.trainedWords.length > 0
-              ? `已补全 ${rec.displayName} 及 ${rec.trainedWords.length} 个触发词`
-              : `已补全 LoRA：${rec.displayName}`,
-            "success"
-          );
+          const { selectedCount, classified } = applyPickedRecord(rec, {
+            applyRecommendedWeight: true,
+            forceTriggers: true,
+          });
+          if (selectedCount > 0) {
+            notifyToast(`已补全 ${rec.displayName} 及 ${selectedCount} 个触发词`, "success");
+          } else if (classified.appearance.length > 0 || classified.outfit.length > 0) {
+            notifyToast(`已补全 ${rec.displayName}（无基础角色词，可勾选上方外貌/服装词自动填入）`, "info");
+          } else {
+            notifyToast(`已补全 LoRA：${rec.displayName}`, "success");
+          }
         });
         suggestBox.appendChild(itemBtn);
         const sThumb = itemBtn.querySelector(".st-chatu8-pre-suggest-thumb");
@@ -1199,23 +1494,36 @@ class PromptReplaceVisualEditor {
         notifyToast(`未在 LoRA 库中找到「${raw}」`, "warning");
         return;
       }
-      applyPickedRecord(matched, { applyRecommendedWeight: true, forceTriggers: true });
-      notifyToast(
-        matched.trainedWords.length > 0
-          ? `已自动补全 ${matched.displayName} 与触发词`
-          : `已补全路径 ${matched.targetName}（该 LoRA 无内置触发词）`,
-        "success"
-      );
+      const { selectedCount, classified } = applyPickedRecord(matched, {
+        applyRecommendedWeight: true,
+        forceTriggers: true,
+      });
+      if (selectedCount > 0) {
+        notifyToast(`已按当前开关补全 ${matched.displayName}（${selectedCount} 个触发词）`, "success");
+      } else if (classified.appearance.length > 0 || classified.outfit.length > 0) {
+        notifyToast(`已补全 ${matched.displayName}（无基础角色词，可勾选上方外貌/服装词）`, "info");
+      } else {
+        notifyToast(`已补全路径 ${matched.targetName}（该 LoRA 无内置触发词）`, "success");
+      }
     });
 
     // 从 LoRA 管理器图库挑选
     card.querySelector(".st-chatu8-pre-pick-btn").addEventListener("click", () => {
       openLoraManagerModal({
         pickerMode: true,
-        pickerTitle: "选择要路由的 LoRA（选中后自动补全路径与触发词）",
+        pickerTitle: "选择要路由的 LoRA（按自动填入开关补全触发词）",
         onPick: (picked) => {
-          applyPickedRecord(picked, { applyRecommendedWeight: true, forceTriggers: true });
-          notifyToast(`已填入 LoRA：${picked.displayName || picked.name}`, "success");
+          const { selectedCount, classified } = applyPickedRecord(picked, {
+            applyRecommendedWeight: true,
+            forceTriggers: true,
+          });
+          if (selectedCount > 0) {
+            notifyToast(`已填入 ${picked.displayName || picked.name}（${selectedCount} 个触发词）`, "success");
+          } else if (classified.appearance.length > 0 || classified.outfit.length > 0) {
+            notifyToast(`已填入 ${picked.displayName || picked.name}（无基础角色词，可勾选上方外貌/服装词）`, "info");
+          } else {
+            notifyToast(`已填入 LoRA：${picked.displayName || picked.name}`, "success");
+          }
         },
       });
     });
