@@ -678,6 +678,11 @@
     color: var(--st-chatu8-text-secondary, #b0b5c0);
 }
 
+.st-chatu8-lm-target-info.is-picker {
+    color: #ddd6fe;
+    font-weight: 600;
+}
+
 /* 主网格体 */
 .st-chatu8-lm-modal-body {
     flex: 1;

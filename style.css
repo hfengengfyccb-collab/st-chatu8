@@ -23,6 +23,7 @@
 @import url('./styles/presetBox.css');
 @import url('./styles/lora-manager.css');
 @import url('./styles/workflow-webui.css');
+@import url('./styles/prompt-replace-editor.css');
 
 /* Sub-navigation styles */
 .st-chatu8-sub-nav {

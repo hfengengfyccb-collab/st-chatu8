@@ -269,6 +269,10 @@ import {
   openWorkflowWebUI,
   resolveNegativeOneSeedsInWorkflow
 } from "./workflow-webui.js";
+import {
+  initPromptReplaceEditors,
+  syncAllPromptReplaceVisualEditors
+} from "./prompt-replace-editor.js";
 
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -73708,6 +73712,7 @@ function refreshInputFields(changedSettings, settings3) {
           comfyElement.value = currentReplace ?? "";
           refreshCount++;
         }
+        syncAllPromptReplaceVisualEditors(true);
       }
     }
     syncRangeInputs(key, value);
@@ -90765,6 +90770,7 @@ function syncAllPromptReplaceFields(force = false) {
       if (warning) $(warning).hide();
     }
   });
+  syncAllPromptReplaceVisualEditors(true);
 }
 function prompt_replace_change(mode) {
   const settings3 = extension_settings67[extensionName];
@@ -90875,6 +90881,7 @@ function prompt_replace_update(mode) {
       const textarea = document.getElementById("prompt_replace_text" + suffix);
       const warning = textarea.closest(".st-chatu8-field-col").querySelector(".st-chatu8-unsaved-warning");
       if (warning) $(warning).hide();
+      syncAllPromptReplaceVisualEditors(true);
     }
   });
 }
@@ -117516,6 +117523,7 @@ async function initUI({ check_update: check_update2 }) {
         if (warning) $(warning).hide();
       }
     });
+    syncAllPromptReplaceVisualEditors(true);
     ensurePromptTriggerSettings(settings2);
     syncPromptTriggerEntryUI();
     if (!settings2.workers) {
@@ -117777,6 +117785,13 @@ async function initUI({ check_update: check_update2 }) {
     settingsModal.find(`#st-chatu8-tab-${firstTabId}`).addClass("active");
   }
   initPromptReplaceControls(settingsModal);
+  initPromptReplaceEditors(settingsModal, {
+    showToast: (msg, type = "info") => {
+      if (typeof toastr !== "undefined" && typeof toastr[type] === "function") {
+        toastr[type](msg);
+      }
+    }
+  });
   initPromptTriggerControls(settingsModal);
   setupWorldBookEventListener();
   initCharacterSettings(settingsModal);

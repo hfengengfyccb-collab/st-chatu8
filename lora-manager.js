@@ -611,6 +611,7 @@ let uiState = {
   loadedPages: 1,
   savedScrollTop: 0,
   previewBlobCache: new Map(),
+  pickerSession: null,
 };
 
 let workerWatchTimer = null;
@@ -811,6 +812,9 @@ function appendRuleToPromptReplace(triggerWord, loraName, strength) {
     });
   }
   moduleCtx.saveSettings?.();
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("st-chatu8:prompt-replace-sync"));
+  }
   return true;
 }
 
@@ -1491,6 +1495,136 @@ export function hydrateMountedRowThumb(thumbWrap, entryName, displayName) {
     .catch(() => {});
 }
 
+function buildLoraPickerRecord(item) {
+  if (!item || typeof item !== "object" || isExcludedVideoItem(item)) return null;
+  const targetName = buildLoraItemTargetName(item);
+  if (!targetName) return null;
+  const tips = parseUsageTips(item.usage_tips);
+  const strength = tips.strength ?? 1;
+  const clipStrength = tips.clipStrength ?? strength;
+  return {
+    name: targetName,
+    targetName,
+    displayName: getLoraDisplayName(targetName),
+    title: item.model_name || item.file_name || getLoraDisplayName(targetName),
+    folder: normalizeFolderPath(item.folder || ""),
+    baseModel: item.base_model || "",
+    strength,
+    clipStrength,
+    trainedWords: extractTrainedWords(item),
+    item,
+  };
+}
+
+export async function searchLorasForPicker(query = "", limit = 12) {
+  const q = String(query || "").trim();
+  const maxResults = Math.max(1, Math.min(30, Number(limit) || 12));
+  const seen = new Set();
+  const results = [];
+
+  const pushItem = (item) => {
+    const rec = buildLoraPickerRecord(item);
+    if (!rec) return;
+    const key = rec.targetName.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(rec);
+  };
+
+  try {
+    const params = new URLSearchParams();
+    params.set("page", "1");
+    params.set("page_size", String(Math.max(maxResults * 2, 20)));
+    params.set("sort_by", "name:asc");
+    if (q) {
+      params.set("search", q);
+      params.set("fuzzy_search", "true");
+    }
+    const data = await fetchLmJson(`/api/lm/loras/list?${params.toString()}`);
+    const items = Array.isArray(data?.items) ? data.items : [];
+    indexLoraMetaItems(items);
+    for (const item of items) {
+      pushItem(item);
+      if (results.length >= maxResults) break;
+    }
+    return results;
+  } catch {
+    // Fallback to already-indexed local metadata when ComfyUI is temporarily unreachable
+    const qLower = q.toLowerCase();
+    for (const [key, item] of uiState.loraMetaIndex.entries()) {
+      if (key.startsWith("base::")) continue;
+      if (isExcludedVideoItem(item)) continue;
+      const targetName = buildLoraItemTargetName(item);
+      const hay = `${targetName} ${item.model_name || ""} ${item.file_name || ""}`.toLowerCase();
+      if (!qLower || hay.includes(qLower)) {
+        pushItem(item);
+        if (results.length >= maxResults) break;
+      }
+    }
+    return results;
+  }
+}
+
+export async function lookupLoraDetailsByName(rawName) {
+  const clean = normalizeLoraNameForManager(rawName);
+  if (!clean) return null;
+  const cached = lookupMountedLoraMeta(clean);
+  if (cached && !isExcludedVideoItem(cached)) {
+    return buildLoraPickerRecord(cached);
+  }
+  const resolved = await resolveMountedLoraMeta(clean);
+  if (resolved && !isExcludedVideoItem(resolved)) {
+    return buildLoraPickerRecord(resolved);
+  }
+  const matches = await searchLorasForPicker(getLoraDisplayName(clean) || clean, 6);
+  if (matches.length === 0) return null;
+  const cleanLower = clean.toLowerCase();
+  const baseLower = getLoraDisplayName(clean).toLowerCase();
+  return (
+    matches.find((m) => m.targetName.toLowerCase() === cleanLower) ||
+    matches.find((m) => m.displayName.toLowerCase() === baseLower) ||
+    null
+  );
+}
+
+export function getActiveLoraManagerTargetSummary() {
+  const { workflowObj, error } = readCurrentWorkflowFromEditor();
+  if (error || !workflowObj) {
+    return {
+      hasWorkflow: false,
+      hasNode: false,
+      nodeId: "",
+      title: "",
+      classType: "",
+      nodeCount: 0,
+      error: error || "未检测到有效工作流",
+    };
+  }
+  const nodes = findLoraManagerNodes(workflowObj).filter((n) => !n.isSkipped);
+  if (nodes.length === 0) {
+    return {
+      hasWorkflow: true,
+      hasNode: false,
+      nodeId: "",
+      title: "",
+      classType: "",
+      nodeCount: 0,
+      error: "",
+    };
+  }
+  const targetId = getPreferredTargetNodeId(nodes);
+  const target = nodes.find((n) => n.id === targetId) || nodes[0];
+  return {
+    hasWorkflow: true,
+    hasNode: true,
+    nodeId: target.id,
+    title: target.title,
+    classType: target.classType,
+    nodeCount: nodes.length,
+    error: "",
+  };
+}
+
 // -------------------- 独立节点内 LoRA 列表渲染 --------------------
 
 function renderNodeLorasList(containerEl, workflowObj, nodeInfo, onAfterMutate) {
@@ -2165,10 +2299,18 @@ function applyBrowseStateToControls(modal, browseState) {
   if (sortSel) sortSel.value = uiState.sortBy;
 }
 
-export async function openLoraManagerModal() {
+export async function openLoraManagerModal(options = null) {
   const modal = ensureLoraManagerModal();
   const saved = loadPersistedBrowseState();
   applyBrowseStateToControls(modal, saved);
+
+  uiState.pickerSession =
+    options && options.pickerMode && typeof options.onPick === "function"
+      ? {
+          title: options.pickerTitle || "点击卡片选择要路由的 LoRA",
+          onPick: options.onPick,
+        }
+      : null;
 
   uiState.modalOpen = true;
   uiState.page = 1;
@@ -2192,7 +2334,21 @@ export function closeLoraManagerModal() {
   uiState.modalOpen = false;
   uiState.activeDetailItem = null;
   uiState.drawerOpen = false;
+  uiState.pickerSession = null;
   clearPreviewBlobCache();
+}
+
+function finishPickerSelection(payload) {
+  const session = uiState.pickerSession;
+  if (!session || typeof session.onPick !== "function") return;
+  const callback = session.onPick;
+  closeDetailSheet();
+  closeLoraManagerModal();
+  try {
+    callback(payload);
+  } catch (err) {
+    console.warn("[LoraManager] picker callback error:", err);
+  }
 }
 
 function navigateToFolder(nextFolder) {
@@ -2324,6 +2480,20 @@ function renderFilterChipsAndFolders() {
 function renderModalTargetBar() {
   const bar = document.getElementById("st_chatu8_lm_target_bar");
   if (!bar) return;
+
+  if (uiState.pickerSession) {
+    bar.innerHTML = `
+      <div class="st-chatu8-lm-target-info is-picker">
+        <i class="fa-solid fa-crosshairs"></i>
+        <span>${escapeHtml(uiState.pickerSession.title)}</span>
+      </div>
+      <button type="button" class="st-chatu8-lm-mounted-btn" id="st_chatu8_lm_cancel_picker_btn">
+        <i class="fa-solid fa-xmark"></i> 取消选择
+      </button>
+    `;
+    bar.querySelector("#st_chatu8_lm_cancel_picker_btn")?.addEventListener("click", closeLoraManagerModal);
+    return;
+  }
 
   const { workflowObj, error } = readCurrentWorkflowFromEditor();
   const nodes = workflowObj ? findLoraManagerNodes(workflowObj) : [];
@@ -2696,8 +2866,8 @@ function renderLoraGrid(startIndex = 0) {
             ${tips.strength != null ? `<span>w:${defaultStrength}</span>` : ""}
           </span>
           <button type="button" class="st-chatu8-lm-send-btn">
-            <i class="fa-solid ${hasWorkflowNodes ? "fa-paper-plane" : "fa-copy"}"></i>
-            ${hasWorkflowNodes ? "投送" : "复制"}
+            <i class="fa-solid ${uiState.pickerSession ? "fa-check" : hasWorkflowNodes ? "fa-paper-plane" : "fa-copy"}"></i>
+            ${uiState.pickerSession ? "选用" : hasWorkflowNodes ? "投送" : "复制"}
           </button>
         </div>
       </div>
@@ -2718,6 +2888,18 @@ function renderLoraGrid(startIndex = 0) {
 
     card.querySelector(".st-chatu8-lm-send-btn").addEventListener("click", (e) => {
       e.stopPropagation();
+      if (uiState.pickerSession) {
+        finishPickerSelection({
+          name: fullName,
+          targetName: fullName,
+          displayName: getLoraDisplayName(fullName),
+          strength: defaultStrength,
+          clipStrength: defaultClip,
+          trainedWords,
+          item,
+        });
+        return;
+      }
       if (hasWorkflowNodes) {
         injectLoraIntoSelectedNode({
           name: fullName,
@@ -2832,20 +3014,30 @@ function openDetailSheet(item) {
 
     <div class="st-chatu8-lm-sheet-actions">
       ${
-        hasWorkflowNodes
+        uiState.pickerSession
           ? `
-        <button type="button" class="st-chatu8-lm-sheet-btn primary" id="lm_sheet_append_btn">
-          <i class="fa-solid fa-plus"></i> 追加到工作流
-        </button>
-        <button type="button" class="st-chatu8-lm-sheet-btn" id="lm_sheet_replace_btn">
-          <i class="fa-solid fa-repeat"></i> 替换节点 LoRA
+        <button type="button" class="st-chatu8-lm-sheet-btn primary" id="lm_sheet_pick_btn">
+          <i class="fa-solid fa-check"></i> 选用此 LoRA 填入路由规则
         </button>
       `
-          : ""
+          : `
+        ${
+          hasWorkflowNodes
+            ? `
+          <button type="button" class="st-chatu8-lm-sheet-btn primary" id="lm_sheet_append_btn">
+            <i class="fa-solid fa-plus"></i> 追加到工作流
+          </button>
+          <button type="button" class="st-chatu8-lm-sheet-btn" id="lm_sheet_replace_btn">
+            <i class="fa-solid fa-repeat"></i> 替换节点 LoRA
+          </button>
+        `
+            : ""
+        }
+        <button type="button" class="st-chatu8-lm-sheet-btn" id="lm_sheet_rule_btn">
+          <i class="fa-solid fa-bolt"></i> 写入自动触发规则
+        </button>
+      `
       }
-      <button type="button" class="st-chatu8-lm-sheet-btn" id="lm_sheet_rule_btn">
-        <i class="fa-solid fa-bolt"></i> 写入自动触发规则
-      </button>
       <button type="button" class="st-chatu8-lm-sheet-btn" id="lm_sheet_copy_btn">
         <i class="fa-solid fa-copy"></i> 复制语法
       </button>
@@ -2974,39 +3166,53 @@ function openDetailSheet(item) {
     syncAutoTriggerCheckboxes();
   });
 
-  if (hasWorkflowNodes) {
-    box.querySelector("#lm_sheet_append_btn").addEventListener("click", () => {
-      const ok = injectLoraIntoSelectedNode({
+  if (uiState.pickerSession) {
+    box.querySelector("#lm_sheet_pick_btn")?.addEventListener("click", () => {
+      finishPickerSelection({
         name: fullName,
+        targetName: fullName,
+        displayName: getLoraDisplayName(fullName),
         strength,
-        clipStrength,
+        clipStrength: separateClip ? clipStrength : strength,
         trainedWords,
-        mode: "append",
-        appendTriggerWords: sheetAutoTrigChk.checked,
+        item,
       });
-      if (ok) closeDetailSheet();
     });
-
-    box.querySelector("#lm_sheet_replace_btn").addEventListener("click", () => {
-      const ok = injectLoraIntoSelectedNode({
-        name: fullName,
-        strength,
-        clipStrength,
-        trainedWords,
-        mode: "replace",
-        appendTriggerWords: sheetAutoTrigChk.checked,
+  } else {
+    if (hasWorkflowNodes) {
+      box.querySelector("#lm_sheet_append_btn")?.addEventListener("click", () => {
+        const ok = injectLoraIntoSelectedNode({
+          name: fullName,
+          strength,
+          clipStrength,
+          trainedWords,
+          mode: "append",
+          appendTriggerWords: sheetAutoTrigChk.checked,
+        });
+        if (ok) closeDetailSheet();
       });
-      if (ok) closeDetailSheet();
+
+      box.querySelector("#lm_sheet_replace_btn")?.addEventListener("click", () => {
+        const ok = injectLoraIntoSelectedNode({
+          name: fullName,
+          strength,
+          clipStrength,
+          trainedWords,
+          mode: "replace",
+          appendTriggerWords: sheetAutoTrigChk.checked,
+        });
+        if (ok) closeDetailSheet();
+      });
+    }
+
+    box.querySelector("#lm_sheet_rule_btn")?.addEventListener("click", () => {
+      const defaultKeyword = trainedWords[0] || item.file_name || fullName;
+      const kw = window.prompt("输入用于自动触发此 LoRA 的关键词（将写入 ComfyUI 提示词替换规则）：", defaultKeyword);
+      if (!kw || !kw.trim()) return;
+      const added = appendRuleToPromptReplace(kw.trim(), fullName, strength);
+      notifyToast(added ? `已写入触发规则: ${kw.trim()} → <lora:${fullName}:${strength}>` : "该触发规则已存在", added ? "success" : "info");
     });
   }
-
-  box.querySelector("#lm_sheet_rule_btn").addEventListener("click", () => {
-    const defaultKeyword = trainedWords[0] || item.file_name || fullName;
-    const kw = window.prompt("输入用于自动触发此 LoRA 的关键词（将写入 ComfyUI 提示词替换规则）：", defaultKeyword);
-    if (!kw || !kw.trim()) return;
-    const added = appendRuleToPromptReplace(kw.trim(), fullName, strength);
-    notifyToast(added ? `已写入触发规则: ${kw.trim()} → <lora:${fullName}:${strength}>` : "该触发规则已存在", added ? "success" : "info");
-  });
 
   box.querySelector("#lm_sheet_copy_btn").addEventListener("click", () => {
     const tag = separateClip && Math.abs(strength - clipStrength) > 0.001
