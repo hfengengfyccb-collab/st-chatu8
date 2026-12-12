@@ -581,6 +581,7 @@ let uiState = {
   parseError: null,
   modalOpen: false,
   loading: false,
+  scanningServer: false,
   loadingMore: false,
   errorText: "",
   items: [],
@@ -820,11 +821,11 @@ function appendRuleToPromptReplace(triggerWord, loraName, strength) {
 
 // -------------------- LoraManager REST API 客户端 --------------------
 
-async function fetchLmJson(path) {
+async function fetchLmJson(path, timeoutMs = 15000) {
   const baseUrl = getNormalizedComfyUrl();
   const url = `${baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: "GET",
@@ -843,6 +844,19 @@ async function fetchLmJson(path) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function triggerServerLoraScan(fullRebuild = false) {
+  const query = fullRebuild ? "?full_rebuild=true" : "?full_rebuild=false";
+  const result = await fetchLmJson(`/api/lm/loras/scan${query}`, 120000);
+  uiState.metaLoadedForUrl = "";
+  uiState.loraMetaLoadedForUrl = "";
+  uiState.loraMetaIndex.clear();
+  uiState.folderCoverCache.clear();
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("st-chatu8:lm-library-scanned", { detail: { result, fullRebuild } }));
+  }
+  return result;
 }
 
 async function fetchLorasMetadataIfNeeded(force = false) {
@@ -1828,6 +1842,219 @@ function renderNodeLorasList(containerEl, workflowObj, nodeInfo, onAfterMutate) 
   });
 }
 
+export function areLoraEntryListsEqual(listA, listB) {
+  const a = (Array.isArray(listA) ? listA : []).map(normalizeLoraEntry).filter(Boolean);
+  const b = (Array.isArray(listB) ? listB : []).map(normalizeLoraEntry).filter(Boolean);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].name.toLowerCase() !== b[i].name.toLowerCase()) return false;
+    if (Boolean(a[i].active) !== Boolean(b[i].active)) return false;
+    if (Math.abs(a[i].strength - b[i].strength) > 0.001) return false;
+    if (Math.abs(a[i].clipStrength - b[i].clipStrength) > 0.001) return false;
+  }
+  return true;
+}
+
+export function getWorkflowLoraPresetStore(settings, workflowKey = "默认") {
+  const key = String(workflowKey || "默认").trim() || "默认";
+  if (!settings || typeof settings !== "object") {
+    return { active: "", presets: {} };
+  }
+  if (!settings.lm_lora_presets || typeof settings.lm_lora_presets !== "object") {
+    settings.lm_lora_presets = {};
+  }
+  const existing = settings.lm_lora_presets[key];
+  if (!existing || typeof existing !== "object") {
+    settings.lm_lora_presets[key] = { active: "", presets: {} };
+  } else {
+    if (typeof existing.active !== "string") existing.active = "";
+    if (!existing.presets || typeof existing.presets !== "object") existing.presets = {};
+  }
+  return settings.lm_lora_presets[key];
+}
+
+export function listWorkflowLoraPresets(settings, workflowKey = "默认") {
+  const store = getWorkflowLoraPresetStore(settings, workflowKey);
+  const items = Object.entries(store.presets).map(([name, rawEntries]) => {
+    const loras = (Array.isArray(rawEntries) ? rawEntries : [])
+      .map(normalizeLoraEntry)
+      .filter(Boolean);
+    const activeCount = loras.filter((l) => l.active !== false).length;
+    return {
+      name,
+      loras,
+      activeCount,
+      totalCount: loras.length,
+    };
+  });
+  return {
+    active: store.active || "",
+    items,
+  };
+}
+
+export function saveWorkflowLoraPreset(settings, workflowKey, presetName, loras) {
+  const cleanName = String(presetName || "").trim();
+  if (!cleanName || !settings || typeof settings !== "object") return false;
+  const store = getWorkflowLoraPresetStore(settings, workflowKey);
+  const normalized = (Array.isArray(loras) ? loras : [])
+    .map(normalizeLoraEntry)
+    .filter(Boolean)
+    .map((item) => ({ ...item }));
+  store.presets[cleanName] = normalized;
+  store.active = cleanName;
+  return true;
+}
+
+export function deleteWorkflowLoraPreset(settings, workflowKey, presetName) {
+  const cleanName = String(presetName || "").trim();
+  if (!cleanName || !settings || typeof settings !== "object") return false;
+  const store = getWorkflowLoraPresetStore(settings, workflowKey);
+  if (!Object.prototype.hasOwnProperty.call(store.presets, cleanName)) return false;
+  delete store.presets[cleanName];
+  if (store.active === cleanName) {
+    store.active = "";
+  }
+  return true;
+}
+
+export function createLoraPresetBar(options = {}) {
+  const settings = options.settings || getSettingsSafe();
+  const wfKey = String(options.workflowKey || getCurrentWorkflowId() || "默认");
+  const getCurrentLoras =
+    typeof options.getCurrentLoras === "function" ? options.getCurrentLoras : () => [];
+  const onApplyPresetLoras =
+    typeof options.onApplyPresetLoras === "function" ? options.onApplyPresetLoras : () => {};
+  const onPresetsMutated =
+    typeof options.onPresetsMutated === "function" ? options.onPresetsMutated : () => {};
+  const persistSettings =
+    typeof options.saveSettings === "function"
+      ? options.saveSettings
+      : () => moduleCtx.saveSettings?.();
+
+  const currentLoras = getCurrentLoras();
+  const { active, items } = listWorkflowLoraPresets(settings, wfKey);
+
+  // 判断当前节点内容与激活预设是否一致（若已微调则显示 * 提醒可覆盖更新）
+  const activeItem = items.find((it) => it.name === active) || null;
+  const matchedItem =
+    (activeItem && areLoraEntryListsEqual(currentLoras, activeItem.loras) ? activeItem : null) ||
+    items.find((it) => areLoraEntryListsEqual(currentLoras, it.loras)) ||
+    null;
+  const effectiveActiveName = matchedItem ? matchedItem.name : activeItem ? activeItem.name : "";
+  const isDirtyVsActive = Boolean(activeItem && !areLoraEntryListsEqual(currentLoras, activeItem.loras));
+
+  const box = document.createElement("div");
+  box.className = "st-chatu8-lm-preset-box";
+
+  const head = document.createElement("div");
+  head.className = "st-chatu8-lm-preset-head";
+  head.innerHTML = `
+    <span class="st-chatu8-lm-preset-title">
+      <i class="fa-solid fa-bookmark"></i>
+      <span>快捷 LoRA 预设</span>
+      ${
+        items.length > 0
+          ? `<span class="st-chatu8-lm-preset-count">${items.length}</span>`
+          : ""
+      }
+    </span>
+    <div class="st-chatu8-lm-preset-actions">
+      <button type="button" class="st-chatu8-lm-preset-act-btn is-primary" data-act="save-as" title="把当前 LoRA 组合保存为新预设">
+        <i class="fa-solid fa-plus"></i><span>存为预设</span>
+      </button>
+      ${
+        effectiveActiveName
+          ? `<button type="button" class="st-chatu8-lm-preset-act-btn ${isDirtyVsActive ? "is-dirty" : ""}" data-act="update" title="用当前 LoRA 列表覆盖更新预设「${escapeHtml(effectiveActiveName)}」">
+              <i class="fa-solid fa-floppy-disk"></i><span>${isDirtyVsActive ? "更新*" : "更新"}</span>
+            </button>
+            <button type="button" class="st-chatu8-lm-preset-act-btn is-danger" data-act="delete" title="删除预设「${escapeHtml(effectiveActiveName)}」">
+              <i class="fa-solid fa-trash"></i>
+            </button>`
+          : ""
+      }
+    </div>
+  `;
+  box.appendChild(head);
+
+  if (items.length === 0) {
+    const hint = document.createElement("div");
+    hint.className = "st-chatu8-lm-preset-empty";
+    hint.textContent = "将当前 LoRA 组合存为预设后，无需切换工作流即可一键在多套 LoRA 配置间快速切换。";
+    box.appendChild(hint);
+  } else {
+    const pillsWrap = document.createElement("div");
+    pillsWrap.className = "st-chatu8-lm-preset-pills";
+    items.forEach((it) => {
+      const pill = document.createElement("button");
+      pill.type = "button";
+      const isAct = it.name === effectiveActiveName;
+      pill.className = `st-chatu8-lm-preset-pill${isAct ? " is-active" : ""}${isAct && isDirtyVsActive ? " is-dirty" : ""}`;
+      pill.title = `点击切换到预设「${it.name}」（${it.activeCount}/${it.totalCount} 启用）`;
+      pill.innerHTML = `
+        <span class="pill-name">${escapeHtml(it.name)}${isAct && isDirtyVsActive ? "*" : ""}</span>
+        <span class="pill-count">${it.activeCount}/${it.totalCount}</span>
+      `;
+      pill.addEventListener("click", () => {
+        const store = getWorkflowLoraPresetStore(settings, wfKey);
+        store.active = it.name;
+        persistSettings();
+        const cloned = it.loras.map((entry) => ({ ...entry }));
+        onApplyPresetLoras(cloned, it.name);
+        notifyToast(`已切换 LoRA 预设：${it.name}（${it.activeCount}/${it.totalCount} 启用）`, "success");
+      });
+      pillsWrap.appendChild(pill);
+    });
+    box.appendChild(pillsWrap);
+  }
+
+  head.querySelector('[data-act="save-as"]')?.addEventListener("click", () => {
+    const latestLoras = getCurrentLoras();
+    const defaultSuggestion =
+      latestLoras.length === 0
+        ? "无 LoRA"
+        : getLoraDisplayName(latestLoras.find((l) => l.active !== false)?.name || latestLoras[0].name) ||
+          `配置 ${items.length + 1}`;
+    const name = window.prompt(
+      `为当前工作流「${wfKey}」保存 LoRA 预设（共 ${latestLoras.length} 个 LoRA）：`,
+      defaultSuggestion
+    );
+    if (!name || !name.trim()) return;
+    const cleanName = name.trim();
+    const store = getWorkflowLoraPresetStore(settings, wfKey);
+    if (
+      Object.prototype.hasOwnProperty.call(store.presets, cleanName) &&
+      !window.confirm(`预设「${cleanName}」已存在，是否覆盖？`)
+    ) {
+      return;
+    }
+    saveWorkflowLoraPreset(settings, wfKey, cleanName, latestLoras);
+    persistSettings();
+    notifyToast(`已保存 LoRA 预设：${cleanName}`, "success");
+    onPresetsMutated();
+  });
+
+  head.querySelector('[data-act="update"]')?.addEventListener("click", () => {
+    if (!effectiveActiveName) return;
+    const latestLoras = getCurrentLoras();
+    saveWorkflowLoraPreset(settings, wfKey, effectiveActiveName, latestLoras);
+    persistSettings();
+    notifyToast(`已更新 LoRA 预设：${effectiveActiveName}`, "success");
+    onPresetsMutated();
+  });
+
+  head.querySelector('[data-act="delete"]')?.addEventListener("click", () => {
+    if (!effectiveActiveName) return;
+    if (!window.confirm(`确定删除 LoRA 预设「${effectiveActiveName}」吗？`)) return;
+    deleteWorkflowLoraPreset(settings, wfKey, effectiveActiveName);
+    persistSettings();
+    notifyToast(`已删除 LoRA 预设：${effectiveActiveName}`, "info");
+    onPresetsMutated();
+  });
+
+  return box;
+}
+
 // -------------------- 设置页独立管理面板 --------------------
 
 export function refreshLoraManagerPanel() {
@@ -1951,6 +2178,22 @@ export function refreshLoraManagerPanel() {
   nodeRow.appendChild(labelEl);
   nodeRow.appendChild(selectEl);
   body.appendChild(nodeRow);
+
+  // 同工作流快捷 LoRA 配置预设栏
+  const presetBar = createLoraPresetBar({
+    settings: getSettingsSafe(),
+    workflowKey: getCurrentWorkflowId(),
+    getCurrentLoras: () => readNodeLoras(targetNode.rawNode),
+    onApplyPresetLoras: (presetLoras) => {
+      writeNodeLoras(targetNode.rawNode, presetLoras);
+      writeWorkflowBackToEditor(workflowObj);
+      refreshLoraManagerPanel();
+    },
+    onPresetsMutated: () => {
+      refreshLoraManagerPanel();
+    },
+  });
+  body.appendChild(presetBar);
 
   const listWrap = document.createElement("div");
   listWrap.className = "st-chatu8-lm-node-list-wrap";
@@ -2081,7 +2324,7 @@ function ensureLoraManagerModal() {
           <button type="button" class="st-chatu8-lm-filter-pill" id="st_chatu8_lm_clear_cache_btn" title="清理本地预览缓存">
             <i class="fa-solid fa-broom"></i>
           </button>
-          <button type="button" class="st-chatu8-lm-filter-pill" id="st_chatu8_lm_refresh_btn" title="刷新列表">
+          <button type="button" class="st-chatu8-lm-filter-pill" id="st_chatu8_lm_refresh_btn" title="同步扫描电脑端 LoRA 文件夹并刷新列表">
             <i class="fa-solid fa-rotate"></i>
           </button>
         </div>
@@ -2194,11 +2437,49 @@ function bindModalStaticEvents(modal) {
     renderLoraGrid();
   });
 
-  modal.querySelector("#st_chatu8_lm_refresh_btn").addEventListener("click", () => {
+  const refreshBtn = modal.querySelector("#st_chatu8_lm_refresh_btn");
+  refreshBtn.addEventListener("click", async () => {
+    if (uiState.scanningServer) return;
+    uiState.scanningServer = true;
+    uiState.loading = true;
+    uiState.errorText = "";
     uiState.page = 1;
     uiState.loadedPages = 1;
     saveBrowseState({ scrollTop: 0, loadedPages: 1 });
-    reloadModalLoras(true);
+
+    refreshBtn.disabled = true;
+    refreshBtn.classList.add("is-active");
+    refreshBtn.querySelector("i")?.classList.add("fa-spin");
+    renderModalStatus();
+
+    let scanOk = false;
+    let scanWarnMsg = "";
+    try {
+      const scanRes = await triggerServerLoraScan(false);
+      scanOk = scanRes?.status !== "cancelled";
+      if (scanRes?.status === "cancelled") {
+        scanWarnMsg = "电脑端扫描已取消，已刷新当前列表";
+      }
+    } catch (err) {
+      scanWarnMsg = `电脑端扫描未完成（${err.message}），已尝试重新拉取列表`;
+    } finally {
+      uiState.scanningServer = false;
+    }
+
+    try {
+      await reloadModalLoras(true);
+      if (!uiState.errorText) {
+        if (scanOk) {
+          notifyToast(`已同步扫描电脑端 LoRA 文件夹并刷新（当前 ${uiState.total} 个）`, "success");
+        } else if (scanWarnMsg) {
+          notifyToast(scanWarnMsg, "warning");
+        }
+      }
+    } finally {
+      refreshBtn.disabled = false;
+      refreshBtn.classList.remove("is-active");
+      refreshBtn.querySelector("i")?.classList.remove("fa-spin");
+    }
   });
 
   modal.querySelector("#st_chatu8_lm_folder_select").addEventListener("change", (e) => {
@@ -2664,7 +2945,9 @@ function renderModalStatus() {
   }
 
   if (statusArea) {
-    if (uiState.loading) {
+    if (uiState.scanningServer) {
+      statusArea.innerHTML = `<div class="st-chatu8-lm-status-msg"><i class="fa-solid fa-spinner fa-spin"></i> 正在通知电脑端 ComfyUI 扫描新 LoRA 文件夹...</div>`;
+    } else if (uiState.loading) {
       statusArea.innerHTML = `<div class="st-chatu8-lm-status-msg"><i class="fa-solid fa-spinner fa-spin"></i> 正在读取 ComfyUI LoRA 库...</div>`;
     } else if (uiState.errorText) {
       statusArea.innerHTML = `

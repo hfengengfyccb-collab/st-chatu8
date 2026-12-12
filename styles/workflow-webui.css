@@ -267,6 +267,15 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    flex-wrap: wrap;
+}
+
+.st-chatu8-wfui-field-label-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex: 1 1 auto;
 }
 
 .st-chatu8-wfui-label {
@@ -281,6 +290,41 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+}
+
+/* ---------- 数值微调步进器（[-] [数值] [+]） ---------- */
+.st-chatu8-wfui-stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.st-chatu8-wfui-step-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border-radius: 8px;
+    border: 1px solid var(--st-chatu8-border-color, rgba(255, 255, 255, 0.16));
+    background: var(--st-chatu8-bg-tertiary, rgba(127, 127, 127, 0.12));
+    color: var(--st-chatu8-text-primary, inherit);
+    font-size: 0.72rem;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: border-color 0.15s ease, background 0.15s ease, transform 0.08s ease;
+    user-select: none;
+}
+
+.st-chatu8-wfui-step-btn:hover {
+    border-color: var(--st-chatu8-accent-primary, #8b6cf6);
+    background: rgba(139, 108, 246, 0.18);
+}
+
+.st-chatu8-wfui-step-btn:active {
+    transform: scale(0.93);
 }
 
 .st-chatu8-wfui-ph-badge {
@@ -373,18 +417,25 @@
 }
 
 .st-chatu8-wfui-num-input {
-    width: 76px;
+    width: 68px;
     flex-shrink: 0;
-    height: 36px;
-    padding: 0 8px;
-    border-radius: 10px;
+    height: 30px;
+    padding: 0 6px;
+    border-radius: 8px;
     border: 1px solid var(--st-chatu8-border-color, rgba(255, 255, 255, 0.14));
     background: var(--st-chatu8-bg-primary, #171923);
     color: var(--st-chatu8-text-primary, #eef0f7);
-    font-size: 0.9rem;
+    font-size: 0.86rem;
     font-variant-numeric: tabular-nums;
     text-align: center;
     box-sizing: border-box;
+    -moz-appearance: textfield;
+}
+
+.st-chatu8-wfui-num-input::-webkit-outer-spin-button,
+.st-chatu8-wfui-num-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
 }
 
 .st-chatu8-wfui-text-input,
@@ -452,7 +503,120 @@
     background: rgba(139, 108, 246, 0.16);
 }
 
-/* ---------- 尺寸快捷条 ---------- */
+/* ---------- 尺寸快捷条：两步选择（1. 总像素 MP -> 2. 画幅比例） ---------- */
+.st-chatu8-wfui-res-selector {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 12px;
+    background: var(--st-chatu8-bg-primary, rgba(127, 127, 127, 0.06));
+    border: 1px solid var(--st-chatu8-border-color, rgba(255, 255, 255, 0.12));
+}
+
+.st-chatu8-wfui-res-subhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.st-chatu8-wfui-res-step-title {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--st-chatu8-text-secondary, #a8aec0);
+}
+
+.st-chatu8-wfui-res-live-mp {
+    font-size: 0.74rem;
+    font-variant-numeric: tabular-nums;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(139, 108, 246, 0.16);
+    color: var(--st-chatu8-accent-primary, #8b6cf6);
+    font-weight: 600;
+}
+
+.st-chatu8-wfui-mp-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.st-chatu8-wfui-mp-chip {
+    min-width: 54px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+
+.st-chatu8-wfui-swap-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--st-chatu8-border-color, rgba(255, 255, 255, 0.16));
+    background: var(--st-chatu8-bg-secondary, transparent);
+    color: var(--st-chatu8-text-secondary, #b2b8cb);
+    font-size: 0.74rem;
+    cursor: pointer;
+}
+
+.st-chatu8-wfui-swap-btn:hover {
+    border-color: var(--st-chatu8-accent-primary, #8b6cf6);
+    color: var(--st-chatu8-accent-primary, #8b6cf6);
+}
+
+.st-chatu8-wfui-aspect-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.st-chatu8-wfui-aspect-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 7px 6px;
+    border-radius: 10px;
+    border: 1px solid var(--st-chatu8-border-color, rgba(255, 255, 255, 0.14));
+    background: var(--st-chatu8-bg-secondary, rgba(127, 127, 127, 0.08));
+    color: var(--st-chatu8-text-primary, inherit);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.st-chatu8-wfui-aspect-btn:hover {
+    border-color: var(--st-chatu8-accent-primary, #8b6cf6);
+}
+
+.st-chatu8-wfui-aspect-btn .aspect-ratio-label {
+    font-size: 0.82rem;
+    font-weight: 700;
+    line-height: 1.2;
+}
+
+.st-chatu8-wfui-aspect-btn .aspect-ratio-dims {
+    font-size: 0.7rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--st-chatu8-text-secondary, #9ea5b8);
+    line-height: 1.2;
+}
+
+.st-chatu8-wfui-aspect-btn.is-active {
+    background: var(--st-chatu8-accent-primary, #8b6cf6);
+    border-color: transparent;
+    color: #fff;
+}
+
+.st-chatu8-wfui-aspect-btn.is-active .aspect-ratio-dims {
+    color: rgba(255, 255, 255, 0.88);
+}
+
 .st-chatu8-wfui-preset-chips {
     display: flex;
     align-items: center;

@@ -13,6 +13,7 @@ import {
   getLoraDisplayName,
   hydrateMountedRowThumb,
   openLoraManagerModal,
+  createLoraPresetBar,
 } from "./lora-manager.js";
 
 export const PLACEHOLDER_SETTING_MAP = Object.freeze({
@@ -75,16 +76,96 @@ const SCHEDULER_FALLBACKS = [
   "kl_optimal",
 ];
 
-const QUICK_RESOLUTION_PRESETS = [
-  { label: "1:1 方图", width: 1024, height: 1024 },
-  { label: "2:3 竖图", width: 832, height: 1216 },
-  { label: "3:2 横图", width: 1216, height: 832 },
-  { label: "3:4 竖图", width: 896, height: 1152 },
-  { label: "4:3 横图", width: 1152, height: 896 },
-  { label: "9:16 手机", width: 720, height: 1280 },
-  { label: "16:9 宽屏", width: 1280, height: 720 },
-  { label: "512×768", width: 512, height: 768 },
-];
+export const RESOLUTION_MP_PRESETS = Object.freeze([0.5, 1, 1.5, 2, 2.5, 3, 4]);
+
+export const ASPECT_RATIO_PRESETS = Object.freeze([
+  { id: "1:1", label: "1:1", sub: "方图", rw: 1, rh: 1 },
+  { id: "3:4", label: "3:4", sub: "竖图", rw: 3, rh: 4 },
+  { id: "4:3", label: "4:3", sub: "横图", rw: 4, rh: 3 },
+  { id: "2:3", label: "2:3", sub: "竖图", rw: 2, rh: 3 },
+  { id: "3:2", label: "3:2", sub: "横图", rw: 3, rh: 2 },
+  { id: "9:16", label: "9:16", sub: "手机", rw: 9, rh: 16 },
+  { id: "16:9", label: "16:9", sub: "宽屏", rw: 16, rh: 9 },
+  { id: "1:2", label: "1:2", sub: "长竖", rw: 1, rh: 2 },
+  { id: "2:1", label: "2:1", sub: "超宽", rw: 2, rh: 1 },
+]);
+
+const ONE_MP_CLASSIC_MAP = Object.freeze({
+  "1:1": [1024, 1024],
+  "3:4": [896, 1152],
+  "4:3": [1152, 896],
+  "2:3": [832, 1216],
+  "3:2": [1216, 832],
+  "9:16": [768, 1344],
+  "16:9": [1344, 768],
+  "1:2": [704, 1408],
+  "2:1": [1408, 704],
+});
+
+export function computeResolutionForMpAndAspect(mp, rw, rh, align = 16) {
+  const safeMp = Number.isFinite(Number(mp)) && Number(mp) > 0 ? Number(mp) : 1;
+  const safeRw = Number.isFinite(Number(rw)) && Number(rw) > 0 ? Number(rw) : 1;
+  const safeRh = Number.isFinite(Number(rh)) && Number(rh) > 0 ? Number(rh) : 1;
+  const step = Math.max(8, Number.isFinite(Number(align)) && Number(align) >= 8 ? Number(align) : 16);
+
+  const key = `${safeRw}:${safeRh}`;
+  if (Math.abs(safeMp - 1) < 1e-6 && ONE_MP_CLASSIC_MAP[key] && 64 % step === 0) {
+    const [w, h] = ONE_MP_CLASSIC_MAP[key];
+    return {
+      width: w,
+      height: h,
+      actualMp: Math.round(((w * h) / 1_000_000) * 100) / 100,
+    };
+  }
+
+  const targetPixels = safeMp * 1024 * 1024;
+  const rawW = Math.sqrt((targetPixels * safeRw) / safeRh);
+  const rawH = Math.sqrt((targetPixels * safeRh) / safeRw);
+  const width = Math.max(64, Math.round(rawW / step) * step);
+  const height = Math.max(64, Math.round(rawH / step) * step);
+  return {
+    width,
+    height,
+    actualMp: Math.round(((width * height) / 1_000_000) * 100) / 100,
+  };
+}
+
+export function detectClosestMpPreset(width, height) {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return 1;
+  const curMp = (w * h) / (1024 * 1024);
+  let best = RESOLUTION_MP_PRESETS[0];
+  let bestDiff = Math.abs(curMp - best);
+  for (const mp of RESOLUTION_MP_PRESETS) {
+    const diff = Math.abs(curMp - mp);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = mp;
+    }
+  }
+  return best;
+}
+
+export function getStepperDelta(inputName, bounds = null, schema = null, isInt = false) {
+  const lower = String(inputName || "").toLowerCase();
+  if (lower === "width" || lower === "height") {
+    const rawStep = Number(bounds?.step || schema?.step);
+    if (Number.isFinite(rawStep) && rawStep >= 8 && rawStep <= 64) {
+      return rawStep;
+    }
+    return 16;
+  }
+  if (lower === "steps" || lower === "batch_size") return 1;
+  if (lower === "denoise") return 0.05;
+  if (bounds && Number.isFinite(Number(bounds.step)) && Number(bounds.step) > 0) {
+    return Number(bounds.step);
+  }
+  if (schema && Number.isFinite(Number(schema.step)) && Number(schema.step) > 0) {
+    return Number(schema.step);
+  }
+  return isInt ? 1 : 0.05;
+}
 
 const SECTION_META = [
   { key: "sampling", title: "采样参数", icon: "fa-solid fa-gear", defaultExpanded: true },
@@ -694,6 +775,7 @@ const wfUiState = {
   loraNameCache: [],
   loraApiCacheByUrl: new Map(),
   selectedLmNodeId: null,
+  selectedMpByNode: new Map(),
   pendingSettingOverrides: {},
   lastFixedSeedByField: new Map(),
   sectionExpanded: {
@@ -1036,9 +1118,20 @@ function writeNodeInputValue(nodeId, inputName, nextValue, placeholderMapping = 
   }
 }
 
-function buildFieldHeader(labelText, nodeId, inputName, rawValue, schema, onReplacePlaceholder) {
+function buildFieldHeader(
+  labelText,
+  nodeId,
+  inputName,
+  rawValue,
+  schema,
+  onReplacePlaceholder,
+  extraRightControl = null
+) {
   const top = document.createElement("div");
   top.className = "st-chatu8-wfui-field-head";
+
+  const left = document.createElement("div");
+  left.className = "st-chatu8-wfui-field-label-wrap";
 
   const lbl = document.createElement("label");
   lbl.className = "st-chatu8-wfui-label";
@@ -1046,10 +1139,7 @@ function buildFieldHeader(labelText, nodeId, inputName, rawValue, schema, onRepl
   if (schema?.tooltip) {
     lbl.title = schema.tooltip;
   }
-  top.appendChild(lbl);
-
-  const right = document.createElement("div");
-  right.className = "st-chatu8-wfui-field-actions";
+  left.appendChild(lbl);
 
   if (isPlaceholderValue(rawValue)) {
     const phBtn = document.createElement("button");
@@ -1061,7 +1151,7 @@ function buildFieldHeader(labelText, nodeId, inputName, rawValue, schema, onRepl
       e.stopPropagation();
       openPlaceholderPopover(phBtn, inputName, rawValue, schema, onReplacePlaceholder);
     });
-    right.appendChild(phBtn);
+    left.appendChild(phBtn);
   } else {
     const codeBtn = document.createElement("button");
     codeBtn.type = "button";
@@ -1072,11 +1162,68 @@ function buildFieldHeader(labelText, nodeId, inputName, rawValue, schema, onRepl
       e.stopPropagation();
       openPlaceholderPopover(codeBtn, inputName, rawValue, schema, onReplacePlaceholder);
     });
-    right.appendChild(codeBtn);
+    left.appendChild(codeBtn);
   }
 
-  top.appendChild(right);
+  top.appendChild(left);
+
+  if (extraRightControl) {
+    const right = document.createElement("div");
+    right.className = "st-chatu8-wfui-field-actions";
+    right.appendChild(extraRightControl);
+    top.appendChild(right);
+  }
+
   return top;
+}
+
+function createNumericStepper(numBox, stepDelta, onStep) {
+  const wrap = document.createElement("div");
+  wrap.className = "st-chatu8-wfui-stepper";
+
+  const decBtn = document.createElement("button");
+  decBtn.type = "button";
+  decBtn.className = "st-chatu8-wfui-step-btn";
+  decBtn.innerHTML = '<i class="fa-solid fa-minus"></i>';
+  decBtn.title = `减少 ${stepDelta}`;
+  decBtn.setAttribute("aria-label", `减少 ${stepDelta}`);
+  decBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onStep(-stepDelta);
+  });
+
+  const incBtn = document.createElement("button");
+  incBtn.type = "button";
+  incBtn.className = "st-chatu8-wfui-step-btn";
+  incBtn.innerHTML = '<i class="fa-solid fa-plus"></i>';
+  incBtn.title = `增加 ${stepDelta}`;
+  incBtn.setAttribute("aria-label", `增加 ${stepDelta}`);
+  incBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onStep(stepDelta);
+  });
+
+  wrap.appendChild(decBtn);
+  wrap.appendChild(numBox);
+  wrap.appendChild(incBtn);
+  return wrap;
+}
+
+function updateLiveResolutionBadgesForNode(nodeId) {
+  const node = wfUiState.workingWorkflow?.[nodeId];
+  if (!node?.inputs) return;
+  const w = Number(getEffectiveValue(node.inputs.width).value);
+  const h = Number(getEffectiveValue(node.inputs.height).value);
+  const badge = document.querySelector(`[data-wfui-mp-live="${nodeId}"]`);
+  if (badge && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+    const mpVal = ((w * h) / 1_000_000).toFixed(2);
+    badge.textContent = `当前 ${mpVal} MP · ${w}×${h}`;
+  }
+  document.querySelectorAll(`[data-wfui-aspect-node="${nodeId}"]`).forEach((btn) => {
+    const bw = Number(btn.dataset.width);
+    const bh = Number(btn.dataset.height);
+    btn.classList.toggle("is-active", bw === w && bh === h);
+  });
 }
 
 function createSliderNumberField(nodeId, inputName, classType, customLabel = null) {
@@ -1107,26 +1254,13 @@ function createSliderNumberField(nodeId, inputName, classType, customLabel = nul
     updateModalFooterState();
   };
 
-  field.appendChild(
-    buildFieldHeader(
-      customLabel || getFriendlyFieldLabel(inputName, classType),
-      nodeId,
-      inputName,
-      rawValue,
-      schema,
-      onPlaceholderReplace
-    )
-  );
-
-  const row = document.createElement("div");
-  row.className = "st-chatu8-wfui-slider-row";
-
+  const lower = String(inputName).toLowerCase();
   const isInt =
     schema.kind === "int" ||
-    String(inputName).toLowerCase() === "steps" ||
-    String(inputName).toLowerCase() === "width" ||
-    String(inputName).toLowerCase() === "height" ||
-    String(inputName).toLowerCase() === "batch_size";
+    lower === "steps" ||
+    lower === "width" ||
+    lower === "height" ||
+    lower === "batch_size";
 
   const numericVal = Number.isFinite(Number(effectiveVal))
     ? Number(effectiveVal)
@@ -1153,10 +1287,34 @@ function createSliderNumberField(nodeId, inputName, classType, customLabel = nul
   numBox.step = isInt ? "1" : String(Math.min(bounds.step, 0.01));
   numBox.value = String(numericVal);
 
-  const commitNum = (parsed) => {
+  const stepDelta = getStepperDelta(inputName, bounds, schema, isInt);
+
+  const getHardMin = () => {
+    if (lower === "width" || lower === "height") return Math.max(64, Number(schema.min) || 64);
+    if (lower === "steps" || lower === "batch_size") return Math.max(1, Number(schema.min) || 1);
+    if (lower === "denoise") return 0;
+    if (!bounds.lockRange && schema.min !== undefined && Number.isFinite(Number(schema.min))) {
+      return Number(schema.min);
+    }
+    return -Infinity;
+  };
+
+  const getHardMax = () => {
+    if (lower === "denoise") return 1;
+    if (!bounds.lockRange && schema.max !== undefined && Number.isFinite(Number(schema.max))) {
+      return Number(schema.max);
+    }
+    return Infinity;
+  };
+
+  const commitNum = (parsed, syncInput = false) => {
     if (!Number.isFinite(parsed)) return;
-    const finalNum = isInt ? Math.round(parsed) : Math.round(parsed * 10000) / 10000;
+    const clamped = Math.max(getHardMin(), Math.min(getHardMax(), parsed));
+    const finalNum = isInt ? Math.round(clamped) : Math.round(clamped * 10000) / 10000;
     writeNodeInputValue(nodeId, inputName, finalNum, mapping);
+    if (syncInput) {
+      numBox.value = String(finalNum);
+    }
     if (bounds.lockRange) {
       range.value = String(Math.max(bounds.min, Math.min(bounds.max, finalNum)));
     } else {
@@ -1165,21 +1323,43 @@ function createSliderNumberField(nodeId, inputName, classType, customLabel = nul
       range.value = String(finalNum);
     }
     formatSliderRangeFill(range);
+    if (lower === "width" || lower === "height") {
+      updateLiveResolutionBadgesForNode(nodeId);
+    }
     updateSectionSummaryOnly(getNodeCategory(nodeId));
     updateModalFooterState();
   };
+
+  const stepper = createNumericStepper(numBox, stepDelta, (delta) => {
+    const cur = Number(numBox.value);
+    const base = Number.isFinite(cur) ? cur : numericVal;
+    commitNum(base + delta, true);
+  });
+
+  field.appendChild(
+    buildFieldHeader(
+      customLabel || getFriendlyFieldLabel(inputName, classType),
+      nodeId,
+      inputName,
+      rawValue,
+      schema,
+      onPlaceholderReplace,
+      stepper
+    )
+  );
 
   range.addEventListener("input", () => {
     const val = isInt ? parseInt(range.value, 10) : parseFloat(range.value);
     numBox.value = String(val);
     formatSliderRangeFill(range);
-    commitNum(val);
+    commitNum(val, false);
   });
 
+  numBox.addEventListener("focus", () => numBox.select());
   numBox.addEventListener("input", () => {
     if (numBox.value === "" || numBox.value === "-") return;
     const val = isInt ? parseInt(numBox.value, 10) : parseFloat(numBox.value);
-    commitNum(val);
+    commitNum(val, false);
   });
 
   numBox.addEventListener("change", () => {
@@ -1188,12 +1368,12 @@ function createSliderNumberField(nodeId, inputName, classType, customLabel = nul
       numBox.value = range.value;
       return;
     }
-    numBox.value = String(isInt ? Math.round(val) : Math.round(val * 10000) / 10000);
-    commitNum(val);
+    commitNum(val, true);
   });
 
+  const row = document.createElement("div");
+  row.className = "st-chatu8-wfui-slider-row";
   row.appendChild(range);
-  row.appendChild(numBox);
   field.appendChild(row);
   return field;
 }
@@ -1448,19 +1628,46 @@ function createGenericInputField(nodeId, inputName, classType, customLabel = nul
   if (schema.kind === "int" || schema.kind === "float" || typeof effectiveVal === "number") {
     const numInput = document.createElement("input");
     numInput.type = "number";
-    numInput.className = "st-chatu8-wfui-text-input";
+    numInput.className = "st-chatu8-wfui-num-input";
     const isInt = schema.kind === "int" || Number.isInteger(Number(effectiveVal));
+    const stepDelta = getStepperDelta(inputName, null, schema, isInt);
     numInput.step = isInt ? "1" : String(schema.step || 0.01);
-    numInput.value = String(effectiveVal ?? schema.default ?? 0);
+    const initNum = Number(effectiveVal ?? schema.default ?? 0);
+    numInput.value = String(Number.isFinite(initNum) ? initNum : 0);
+
+    const commitPlain = (val, sync = false) => {
+      if (!Number.isFinite(val)) return;
+      const finalVal = isInt ? Math.round(val) : Math.round(val * 10000) / 10000;
+      if (sync) numInput.value = String(finalVal);
+      writeNodeInputValue(nodeId, inputName, finalVal, mapping);
+      updateSectionSummaryOnly(getNodeCategory(nodeId));
+      updateModalFooterState();
+    };
+
+    numInput.addEventListener("focus", () => numInput.select());
     numInput.addEventListener("change", () => {
       const val = isInt ? parseInt(numInput.value, 10) : parseFloat(numInput.value);
-      if (Number.isFinite(val)) {
-        writeNodeInputValue(nodeId, inputName, val, mapping);
-        updateSectionSummaryOnly(getNodeCategory(nodeId));
-        updateModalFooterState();
-      }
+      commitPlain(val, true);
     });
-    field.appendChild(numInput);
+
+    const stepper = createNumericStepper(numInput, stepDelta, (delta) => {
+      const cur = Number(numInput.value);
+      const base = Number.isFinite(cur) ? cur : 0;
+      commitPlain(base + delta, true);
+    });
+
+    field.innerHTML = "";
+    field.appendChild(
+      buildFieldHeader(
+        customLabel || getFriendlyFieldLabel(inputName, classType),
+        nodeId,
+        inputName,
+        rawValue,
+        schema,
+        onPlaceholderReplace,
+        stepper
+      )
+    );
     return field;
   }
 
@@ -1650,33 +1857,62 @@ function renderResolutionBody(container, nodes, analysis) {
     const hasHeight = nodeInfo.editableKeys.includes("height");
 
     if (hasWidth && hasHeight) {
-      const presetBar = document.createElement("div");
-      presetBar.className = "st-chatu8-wfui-preset-chips";
-
       const curW = Number(getEffectiveValue(inputs.width).value);
       const curH = Number(getEffectiveValue(inputs.height).value);
+      const widthSchema = extractInputSchema(wfUiState.objectInfo, nodeInfo.classType, "width");
+      const alignStep =
+        widthSchema?.step && widthSchema.step >= 8 && widthSchema.step <= 64
+          ? widthSchema.step
+          : 16;
 
-      QUICK_RESOLUTION_PRESETS.forEach((preset) => {
+      if (!wfUiState.selectedMpByNode.has(nodeInfo.id)) {
+        wfUiState.selectedMpByNode.set(nodeInfo.id, detectClosestMpPreset(curW, curH));
+      }
+      const selectedMp = wfUiState.selectedMpByNode.get(nodeInfo.id);
+
+      const selectorWrap = document.createElement("div");
+      selectorWrap.className = "st-chatu8-wfui-res-selector";
+
+      // 第一步：选择总像素（MP）
+      const mpHead = document.createElement("div");
+      mpHead.className = "st-chatu8-wfui-res-subhead";
+      const curMpText =
+        Number.isFinite(curW) && Number.isFinite(curH) && curW > 0 && curH > 0
+          ? `当前 ${((curW * curH) / 1_000_000).toFixed(2)} MP · ${curW}×${curH}`
+          : "选择总像素";
+      mpHead.innerHTML = `
+        <span class="st-chatu8-wfui-res-step-title">1. 总像素 (MP)</span>
+        <span class="st-chatu8-wfui-res-live-mp" data-wfui-mp-live="${escapeHtml(nodeInfo.id)}">${escapeHtml(curMpText)}</span>
+      `;
+      selectorWrap.appendChild(mpHead);
+
+      const mpBar = document.createElement("div");
+      mpBar.className = "st-chatu8-wfui-mp-chips";
+      RESOLUTION_MP_PRESETS.forEach((mp) => {
         const chip = document.createElement("button");
         chip.type = "button";
-        const active = curW === preset.width && curH === preset.height;
-        chip.className = `st-chatu8-wfui-preset-chip${active ? " is-active" : ""}`;
-        chip.textContent = preset.label;
+        chip.className = `st-chatu8-wfui-preset-chip st-chatu8-wfui-mp-chip${selectedMp === mp ? " is-active" : ""}`;
+        chip.textContent = `${mp} MP`;
         chip.addEventListener("click", () => {
-          const wInfo = getEffectiveValue(inputs.width);
-          const hInfo = getEffectiveValue(inputs.height);
-          writeNodeInputValue(nodeInfo.id, "width", preset.width, wInfo.mapping);
-          writeNodeInputValue(nodeInfo.id, "height", preset.height, hInfo.mapping);
+          wfUiState.selectedMpByNode.set(nodeInfo.id, mp);
           rerenderSection("resolution");
-          updateModalFooterState();
         });
-        presetBar.appendChild(chip);
+        mpBar.appendChild(chip);
       });
+      selectorWrap.appendChild(mpBar);
+
+      // 第二步：按已选 MP 选择画幅比例
+      const aspectHead = document.createElement("div");
+      aspectHead.className = "st-chatu8-wfui-res-subhead";
+      const aspectTitle = document.createElement("span");
+      aspectTitle.className = "st-chatu8-wfui-res-step-title";
+      aspectTitle.textContent = `2. 画幅比例 (${selectedMp} MP)`;
+      aspectHead.appendChild(aspectTitle);
 
       const swapBtn = document.createElement("button");
       swapBtn.type = "button";
-      swapBtn.className = "st-chatu8-wfui-preset-chip";
-      swapBtn.innerHTML = '<i class="fa-solid fa-arrows-left-right"></i> 互换';
+      swapBtn.className = "st-chatu8-wfui-swap-btn";
+      swapBtn.innerHTML = '<i class="fa-solid fa-arrows-left-right"></i> 宽高互换';
       swapBtn.addEventListener("click", () => {
         const wInfo = getEffectiveValue(inputs.width);
         const hInfo = getEffectiveValue(inputs.height);
@@ -1689,9 +1925,38 @@ function renderResolutionBody(container, nodes, analysis) {
           updateModalFooterState();
         }
       });
-      presetBar.appendChild(swapBtn);
+      aspectHead.appendChild(swapBtn);
+      selectorWrap.appendChild(aspectHead);
 
-      block.appendChild(presetBar);
+      const aspectGrid = document.createElement("div");
+      aspectGrid.className = "st-chatu8-wfui-aspect-grid";
+      ASPECT_RATIO_PRESETS.forEach((ratio) => {
+        const dims = computeResolutionForMpAndAspect(selectedMp, ratio.rw, ratio.rh, alignStep);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const active = curW === dims.width && curH === dims.height;
+        btn.className = `st-chatu8-wfui-aspect-btn${active ? " is-active" : ""}`;
+        btn.dataset.wfuiAspectNode = nodeInfo.id;
+        btn.dataset.width = String(dims.width);
+        btn.dataset.height = String(dims.height);
+        btn.innerHTML = `
+          <span class="aspect-ratio-label">${escapeHtml(ratio.label)}</span>
+          <span class="aspect-ratio-dims">${dims.width}×${dims.height}</span>
+        `;
+        btn.title = `${selectedMp} MP · ${ratio.label} ${ratio.sub} (${dims.width}×${dims.height})`;
+        btn.addEventListener("click", () => {
+          const wInfo = getEffectiveValue(inputs.width);
+          const hInfo = getEffectiveValue(inputs.height);
+          writeNodeInputValue(nodeInfo.id, "width", dims.width, wInfo.mapping);
+          writeNodeInputValue(nodeInfo.id, "height", dims.height, hInfo.mapping);
+          rerenderSection("resolution");
+          updateModalFooterState();
+        });
+        aspectGrid.appendChild(btn);
+      });
+      selectorWrap.appendChild(aspectGrid);
+
+      block.appendChild(selectorWrap);
     }
 
     if (hasWidth) block.appendChild(createSliderNumberField(nodeInfo.id, "width", nodeInfo.classType));
@@ -1754,6 +2019,25 @@ function renderLoraBody(container, nodes, analysis) {
       selRow.appendChild(sel);
       container.appendChild(selRow);
     }
+
+    // 同工作流快捷 LoRA 配置预设栏（与设置面板共享同一预设库）
+    const settingsObj = wfModuleCtx.getSettings?.() || {};
+    const wfKey = settingsObj.workerid || "默认";
+    const presetBar = createLoraPresetBar({
+      settings: settingsObj,
+      workflowKey: wfKey,
+      saveSettings: () => wfModuleCtx.saveSettings?.(),
+      getCurrentLoras: () => readNodeLoras(activeLmNode.rawNode),
+      onApplyPresetLoras: (presetLoras) => {
+        writeNodeLoras(activeLmNode.rawNode, presetLoras);
+        rerenderSection("lora");
+        updateModalFooterState();
+      },
+      onPresetsMutated: () => {
+        rerenderSection("lora");
+      },
+    });
+    container.appendChild(presetBar);
 
     // 搜索并快速添加栏（对应图3）
     const addBar = document.createElement("div");
@@ -2530,6 +2814,11 @@ function ensureWorkflowWebUIModal() {
     }
   });
 
+  // 监听 LoRA 管理器触发服务端扫描：清理前端缓存，使参数可视化内的 LoRA 搜索也能立刻读到新 LoRA
+  window.addEventListener("st-chatu8:lm-library-scanned", () => {
+    wfUiState.loraApiCacheByUrl.clear();
+  });
+
   return modal;
 }
 
@@ -2557,6 +2846,7 @@ export async function openWorkflowWebUI() {
   wfUiState.workingWorkflow = deepCloneJson(parsed);
   wfUiState.pendingSettingOverrides = {};
   wfUiState.selectedLmNodeId = null;
+  wfUiState.selectedMpByNode.clear();
 
   try {
     const [objInfo, fallbackCache] = await Promise.all([
