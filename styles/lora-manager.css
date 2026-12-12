@@ -208,6 +208,23 @@
     font-weight: 600;
 }
 
+.st-chatu8-lm-preset-act-btn.is-clear {
+    color: var(--st-chatu8-text-primary, inherit);
+    border-color: rgba(239, 68, 68, 0.36);
+    background: rgba(239, 68, 68, 0.08);
+}
+
+.st-chatu8-lm-preset-act-btn.is-clear:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.16);
+    border-color: rgba(239, 68, 68, 0.62);
+    color: #dc2626;
+}
+
+.st-chatu8-lm-preset-act-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
 .st-chatu8-lm-preset-act-btn.is-danger:hover {
     background: rgba(239, 68, 68, 0.16);
     border-color: rgba(239, 68, 68, 0.55);

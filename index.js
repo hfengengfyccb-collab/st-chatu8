@@ -276,6 +276,10 @@ import {
   initPromptReplaceEditors,
   syncAllPromptReplaceVisualEditors
 } from "./prompt-replace-editor.js";
+import {
+  initWindowLayout,
+  refreshWindowLayout
+} from "./window-layout.js";
 
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -13310,6 +13314,14 @@ function applySettingsPanelMobileLayout() {
   const panel = $("#ch-settings-modal");
   if (!panel.length || !panel.is(":visible")) return;
   const content = panel.find(".st-chatu8-modal-content");
+  if (panel.hasClass("st-chatu8-modal-fullscreen")) {
+    panel.css({ "align-items": "", "padding-top": "" });
+    content.css({
+      "margin-top": "",
+      "height": ""
+    });
+    return;
+  }
   if (window.innerWidth <= 768) {
     const { topBound, availableHeight } = getMobileLayoutBounds(document);
     panel.css({ "align-items": "start" });
@@ -119246,6 +119258,7 @@ async function initUI({ check_update: check_update2 }) {
     updateNovelaiOtherSiteVisibility();
     updateNovelaiModelUIState(settings2.novelaimode);
     refreshLoraManagerPanel();
+    refreshWindowLayout();
   }
   loadSettingsIntoUI();
   updateGenerationModeHandlers();
@@ -119445,6 +119458,18 @@ async function initUI({ check_update: check_update2 }) {
   initLLMSettings(settingsModal);
   initSendData(settingsModal);
   initKnowledgeBaseSettings(settingsModal);
+  initWindowLayout(settingsModal, {
+    getSettings: () => extension_settings117[extensionName],
+    saveSettings: () => saveSettingsDebounced74(),
+    onFullscreenChange: () => {
+      applySettingsPanelMobileLayout();
+    },
+    showToast: (msg, type = "info") => {
+      if (typeof toastr !== "undefined" && typeof toastr[type] === "function") {
+        toastr[type](msg);
+      }
+    }
+  });
   const $kbNavLink = settingsModal.find('.st-chatu8-nav-link[data-tab="knowledgeBase"]');
   if ($kbNavLink.length) {
     $kbNavLink.toggle(isKnowledgeBaseEnabled());

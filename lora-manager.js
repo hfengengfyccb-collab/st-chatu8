@@ -1960,6 +1960,9 @@ export function createLoraPresetBar(options = {}) {
       }
     </span>
     <div class="st-chatu8-lm-preset-actions">
+      <button type="button" class="st-chatu8-lm-preset-act-btn is-clear" data-act="clear-all" ${currentLoras.length === 0 ? "disabled" : ""} title="${currentLoras.length === 0 ? "当前节点已无挂载的 LoRA" : `一键清空当前节点全部 ${currentLoras.length} 个 LoRA`}">
+        <i class="fa-solid fa-broom"></i><span>清空 LoRA</span>
+      </button>
       <button type="button" class="st-chatu8-lm-preset-act-btn is-primary" data-act="save-as" title="把当前 LoRA 组合保存为新预设">
         <i class="fa-solid fa-plus"></i><span>存为预设</span>
       </button>
@@ -2007,6 +2010,16 @@ export function createLoraPresetBar(options = {}) {
     });
     box.appendChild(pillsWrap);
   }
+
+  head.querySelector('[data-act="clear-all"]')?.addEventListener("click", () => {
+    const latestLoras = getCurrentLoras();
+    if (!Array.isArray(latestLoras) || latestLoras.length === 0) return;
+    const store = getWorkflowLoraPresetStore(settings, wfKey);
+    store.active = "";
+    persistSettings();
+    onApplyPresetLoras([], "");
+    notifyToast(`已一键清空当前节点 LoRA（共移除 ${latestLoras.length} 个）`, "info");
+  });
 
   head.querySelector('[data-act="save-as"]')?.addEventListener("click", () => {
     const latestLoras = getCurrentLoras();
