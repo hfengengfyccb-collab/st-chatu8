@@ -1,5 +1,5 @@
 /* ==========================================================================
-   智绘姬窗口全屏模式 & 功能模块上下位移排序样式
+   智绘姬窗口全屏模式 & 功能模块统一折叠 / 上下位移排序样式
    ========================================================================== */
 
 /* ---------- 1. 顶部操作区与全屏按钮 ---------- */
@@ -95,64 +95,54 @@
     padding-bottom: max(24px, env(safe-area-inset-bottom, 0px));
 }
 
-/* ---------- 3. 模块上下位移按钮（参考 LoRA 管理样式） ---------- */
+/* ---------- 3. 统一可折叠模块顶栏 + 上下位移按钮 ---------- */
+#st-chatu8-settings .st-chatu8-collapsible-section .st-chatu8-section-header {
+    gap: 8px;
+}
+
+#st-chatu8-settings .st-chatu8-collapsible-section .st-chatu8-section-header .st-chatu8-section-title {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
 #st-chatu8-settings .st-chatu8-section-header-right {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
     margin-left: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
 }
 
-#st-chatu8-settings .st-chatu8-lm-header {
-    border-bottom: 1px solid var(--st-chatu8-border-color, rgba(127, 127, 127, 0.22));
-    padding-bottom: 10px;
-    margin-bottom: 12px;
+/* LoraManager 面板 & 自定义 flex 顶栏统一为可折叠标题样式 */
+#st-chatu8-settings .st-chatu8-collapsible-section .st-chatu8-lm-header.st-chatu8-section-header,
+#st-chatu8-settings .st-chatu8-collapsible-section .st-chatu8-custom-section-header.st-chatu8-section-header {
+    flex-wrap: wrap;
+    margin-bottom: 14px !important;
+    padding-bottom: 10px !important;
 }
 
-#st-chatu8-settings .st-chatu8-lm-header > h3 {
-    margin: 0 !important;
-    padding: 0 !important;
-    border-bottom: none !important;
-    flex: 1 1 auto;
-    min-width: 0;
+#st-chatu8-settings .st-chatu8-collapsible-section .st-chatu8-lm-header > h3.st-chatu8-section-title {
     font-size: 1.08rem;
 }
 
-#st-chatu8-settings .st-chatu8-module-order-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    border-bottom: 1px solid var(--st-chatu8-border-color, rgba(127, 127, 127, 0.22));
-    padding-bottom: 10px;
-    margin-bottom: 16px;
-}
-
-#st-chatu8-settings .st-chatu8-module-order-bar.is-sub-heading {
+#st-chatu8-settings .st-chatu8-collapsible-section .st-chatu8-compact-section-header {
     padding-bottom: 8px;
     margin-bottom: 14px;
 }
 
-#st-chatu8-settings .st-chatu8-module-order-bar.is-compact {
-    padding-bottom: 8px;
-    margin-bottom: 12px;
-}
-
-#st-chatu8-settings .st-chatu8-module-order-bar > h3,
-#st-chatu8-settings .st-chatu8-module-order-bar > h4 {
-    margin: 0 !important;
-    padding: 0 !important;
-    border-bottom: none !important;
-    flex: 1 1 auto;
-    min-width: 0;
-}
-
-#st-chatu8-settings .st-chatu8-module-compact-title {
-    font-size: 0.92rem;
+#st-chatu8-settings .st-chatu8-collapsible-section .st-chatu8-module-compact-title {
+    font-size: 0.96rem !important;
     font-weight: 600;
-    color: var(--st-chatu8-text-secondary, inherit);
-    opacity: 0.9;
+    color: var(--st-chatu8-text-secondary, inherit) !important;
+}
+
+/* 折叠状态兜底（覆盖自带 inline margin-bottom 的特殊顶栏） */
+#st-chatu8-settings .st-chatu8-collapsible-section.is-collapsed > .st-chatu8-section-header {
+    border-bottom: none !important;
+    margin-bottom: 0 !important;
+    padding-bottom: 0 !important;
 }
 
 #st-chatu8-settings .st-chatu8-mod-move-group {

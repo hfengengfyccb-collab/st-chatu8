@@ -1,11 +1,13 @@
 /**
  * 智绘姬设置窗口布局增强模块
  * 1. 设置窗口全屏 / 默认窗口切换，并持久记忆上一次选择
- * 2. 各标签页内功能模块上下位移（↑ / ↓）排序，并持久记忆每页顺序
+ * 2. 各标签页内所有功能模块统一支持折叠/展开，并持久记忆折叠状态
+ * 3. 各标签页内功能模块上下位移（↑ / ↓）排序，并持久记忆每页顺序
  */
 
 const FULLSCREEN_STORAGE_KEY = "st_chatu8_window_fullscreen_v1";
 const SECTION_ORDERS_STORAGE_KEY = "st_chatu8_section_orders_v1";
+const COLLAPSE_STORAGE_PREFIX = "st_chatu8_section_collapsed_";
 const SKIP_TAB_IDS = new Set(["about"]);
 
 // -------------------- 纯工具函数（无 DOM 依赖，可独立单测） --------------------
@@ -162,6 +164,34 @@ export function writeSectionOrderPreference(
   safeStorageSet(storage, SECTION_ORDERS_STORAGE_KEY, JSON.stringify(localAll));
 }
 
+export function buildAutoCollapseId(containerKey, moduleKey) {
+  const cleanContainer = String(containerKey || "tab").trim();
+  const cleanModule = String(moduleKey || "sec").trim();
+  return `auto_${cleanContainer}_${cleanModule}`;
+}
+
+export function readSectionCollapsedPreference(
+  sectionId,
+  defaultCollapsed = false,
+  storage = typeof localStorage !== "undefined" ? localStorage : null
+) {
+  if (!sectionId) return Boolean(defaultCollapsed);
+  const saved = safeStorageGet(storage, COLLAPSE_STORAGE_PREFIX + sectionId);
+  if (saved !== null) {
+    return saved === "true";
+  }
+  return Boolean(defaultCollapsed);
+}
+
+export function writeSectionCollapsedPreference(
+  sectionId,
+  collapsed,
+  storage = typeof localStorage !== "undefined" ? localStorage : null
+) {
+  if (!sectionId) return;
+  safeStorageSet(storage, COLLAPSE_STORAGE_PREFIX + sectionId, collapsed ? "true" : "false");
+}
+
 // -------------------- 模块上下文与 DOM 逻辑 --------------------
 
 const layoutCtx = {
@@ -218,7 +248,30 @@ function findDirectHeading(sectionEl) {
   return null;
 }
 
+function findCustomHeaderDiv(sectionEl) {
+  const firstEl = sectionEl.firstElementChild;
+  if (!firstEl || firstEl.tagName !== "DIV") return null;
+  if (
+    firstEl.classList.contains("st-chatu8-section-header") ||
+    firstEl.classList.contains("st-chatu8-lm-header") ||
+    firstEl.classList.contains("st-chatu8-field") ||
+    firstEl.classList.contains("st-chatu8-field-col") ||
+    firstEl.classList.contains("st-chatu8-send-data-layout") ||
+    firstEl.classList.contains("st-chatu8-flex-container")
+  ) {
+    return null;
+  }
+  const heading = Array.from(firstEl.children).find(
+    (child) => child.tagName === "H3" || child.tagName === "H4"
+  );
+  if (!heading) return null;
+  return { headerEl: firstEl, headingEl: heading };
+}
+
 function inferCompactSectionLabel(sectionEl) {
+  if (sectionEl.querySelector(":scope > .st-chatu8-send-data-layout, :scope > .st-chatu8-flex-container")) {
+    return "世界书与条目选择";
+  }
   const firstSelectOrInput = sectionEl.querySelector("select[id], input[id], textarea[id]");
   const firstId = firstSelectOrInput?.id || "";
   if (/^AQT_|^UCP_/i.test(firstId)) {
@@ -234,17 +287,18 @@ function inferCompactSectionLabel(sectionEl) {
 
 function computeSectionBaseKey(sectionEl, index) {
   const sectionId = sectionEl.dataset?.sectionId || sectionEl.getAttribute("data-section-id");
-  if (sectionId && sectionId.trim()) {
+  if (sectionId && sectionId.trim() && !sectionId.startsWith("auto_")) {
     return `sec:${sectionId.trim()}`;
   }
   if (sectionEl.id && sectionEl.id.trim()) {
     return `id:${sectionEl.id.trim()}`;
   }
+  const customHeader = findCustomHeaderDiv(sectionEl);
   const headerHeading =
     sectionEl.querySelector(":scope > .st-chatu8-section-header .st-chatu8-section-title") ||
     sectionEl.querySelector(":scope > .st-chatu8-section-header h3, :scope > .st-chatu8-section-header h4") ||
     sectionEl.querySelector(":scope > .st-chatu8-lm-header h3, :scope > .st-chatu8-lm-header h4") ||
-    sectionEl.querySelector(":scope > .st-chatu8-module-order-bar h3, :scope > .st-chatu8-module-order-bar h4") ||
+    customHeader?.headingEl ||
     findDirectHeading(sectionEl);
   const titleText = extractHeadingText(headerHeading);
   if (titleText) {
@@ -255,6 +309,14 @@ function computeSectionBaseKey(sectionEl, index) {
     return `field:${firstControl.id}`;
   }
   return `idx:${index}`;
+}
+
+function createToggleSpan() {
+  const toggleSpan = document.createElement("span");
+  toggleSpan.className = "st-chatu8-section-toggle";
+  toggleSpan.title = "点击折叠 / 展开";
+  toggleSpan.innerHTML = '<i class="fa-solid fa-chevron-down st-chatu8-section-toggle-icon"></i>';
+  return toggleSpan;
 }
 
 function createMoveControls(onMove) {
@@ -293,88 +355,170 @@ function createMoveControls(onMove) {
   return { group, upBtn, downBtn };
 }
 
-function attachMoveControlsToSection(sectionEl, onMove) {
-  // 防止重复挂载
-  const existing = sectionEl.querySelector(":scope > .st-chatu8-section-header .st-chatu8-mod-move-group, :scope > .st-chatu8-lm-header .st-chatu8-mod-move-group, :scope > .st-chatu8-module-order-bar .st-chatu8-mod-move-group");
-  if (existing) {
+function wrapRemainingChildrenIntoBody(sectionEl, headerEl) {
+  let bodyEl = sectionEl.querySelector(":scope > .st-chatu8-section-body");
+  if (!bodyEl) {
+    bodyEl = document.createElement("div");
+    bodyEl.className = "st-chatu8-section-body";
+    const nodesToMove = [];
+    let node = sectionEl.firstChild;
+    while (node) {
+      const next = node.nextSibling;
+      if (node !== headerEl) {
+        nodesToMove.push(node);
+      }
+      node = next;
+    }
+    for (const child of nodesToMove) {
+      bodyEl.appendChild(child);
+    }
+    sectionEl.appendChild(bodyEl);
+  }
+  return bodyEl;
+}
+
+/**
+ * 将任意 .st-chatu8-settings-section 统一升级为可折叠模块，并按需在标题栏右侧挂载 ↑ ↓ 位移按钮。
+ */
+function enhanceSectionCollapsibleAndOrder(sectionEl, { collapseId, onMove }) {
+  const existingMoveGroup = sectionEl.querySelector(
+    ":scope > .st-chatu8-section-header .st-chatu8-mod-move-group"
+  );
+  if (existingMoveGroup) {
     return {
-      group: existing,
-      upBtn: existing.querySelector('[data-dir="-1"]'),
-      downBtn: existing.querySelector('[data-dir="1"]'),
+      group: existingMoveGroup,
+      upBtn: existingMoveGroup.querySelector('[data-dir="-1"]'),
+      downBtn: existingMoveGroup.querySelector('[data-dir="1"]'),
     };
   }
 
-  const controls = createMoveControls(onMove);
-  sectionEl.classList.add("st-chatu8-reorderable-section");
-
-  // 1) 可折叠模块（如固定提示词、提示词替换）
-  const collapsibleHeader = sectionEl.querySelector(":scope > .st-chatu8-section-header");
-  if (collapsibleHeader) {
-    let rightBox = collapsibleHeader.querySelector(":scope > .st-chatu8-section-header-right");
-    const toggleEl = collapsibleHeader.querySelector(":scope > .st-chatu8-section-toggle");
-    if (!rightBox) {
-      rightBox = document.createElement("div");
-      rightBox.className = "st-chatu8-section-header-right";
-      if (toggleEl) {
-        collapsibleHeader.insertBefore(rightBox, toggleEl);
-        rightBox.appendChild(controls.group);
-        rightBox.appendChild(toggleEl);
-      } else {
-        rightBox.appendChild(controls.group);
-        collapsibleHeader.appendChild(rightBox);
-      }
-    } else {
-      rightBox.insertBefore(controls.group, rightBox.firstChild);
-    }
-    return controls;
+  const moveControls = typeof onMove === "function" ? createMoveControls(onMove) : null;
+  if (moveControls) {
+    sectionEl.classList.add("st-chatu8-reorderable-section");
   }
 
-  // 2) LoraManager 面板等自带 flex header 的模块
+  const wasNativeCollapsible = sectionEl.classList.contains("st-chatu8-collapsible-section");
+  let headerEl = sectionEl.querySelector(":scope > .st-chatu8-section-header");
+
+  if (wasNativeCollapsible && headerEl) {
+    // 1) 原生可折叠模块（如固定提示词、提示词替换、LLM 折叠块）
+    if (moveControls) {
+      let rightBox = headerEl.querySelector(":scope > .st-chatu8-section-header-right");
+      const toggleEl = headerEl.querySelector(":scope > .st-chatu8-section-toggle");
+      if (!rightBox) {
+        rightBox = document.createElement("div");
+        rightBox.className = "st-chatu8-section-header-right";
+        if (toggleEl) {
+          headerEl.insertBefore(rightBox, toggleEl);
+          rightBox.appendChild(moveControls.group);
+          rightBox.appendChild(toggleEl);
+        } else {
+          rightBox.appendChild(moveControls.group);
+          headerEl.appendChild(rightBox);
+        }
+      } else {
+        rightBox.insertBefore(moveControls.group, rightBox.firstChild);
+      }
+    }
+    return moveControls;
+  }
+
+  // 下面处理原本不可折叠的模块，统一升级为 .st-chatu8-collapsible-section
   const lmHeader = sectionEl.querySelector(":scope > .st-chatu8-lm-header");
+  const customHeader = !lmHeader ? findCustomHeaderDiv(sectionEl) : null;
+  const directHeading = !lmHeader && !customHeader ? findDirectHeading(sectionEl) : null;
+
   if (lmHeader) {
-    let rightBox = lmHeader.querySelector(":scope > .st-chatu8-section-header-right");
-    const badgeEl = lmHeader.querySelector(":scope > .st-chatu8-lm-badge");
-    if (!rightBox) {
-      rightBox = document.createElement("div");
-      rightBox.className = "st-chatu8-section-header-right";
-      if (badgeEl) {
-        lmHeader.insertBefore(rightBox, badgeEl);
-        rightBox.appendChild(badgeEl);
-        rightBox.appendChild(controls.group);
-      } else {
-        rightBox.appendChild(controls.group);
-        lmHeader.appendChild(rightBox);
-      }
-    } else {
-      rightBox.appendChild(controls.group);
+    // 2) LoraManager 节点管理面板
+    headerEl = lmHeader;
+    headerEl.classList.add("st-chatu8-section-header");
+    const hEl = headerEl.querySelector(":scope > h3, :scope > h4");
+    if (hEl) hEl.classList.add("st-chatu8-section-title");
+
+    const badgeEl = headerEl.querySelector(":scope > .st-chatu8-lm-badge");
+    const rightBox = document.createElement("div");
+    rightBox.className = "st-chatu8-section-header-right";
+    if (badgeEl) rightBox.appendChild(badgeEl);
+    if (moveControls) rightBox.appendChild(moveControls.group);
+    rightBox.appendChild(createToggleSpan());
+    headerEl.appendChild(rightBox);
+
+    wrapRemainingChildrenIntoBody(sectionEl, headerEl);
+  } else if (customHeader) {
+    // 3) 自带标题+操作按钮的 flex 顶栏（如 LLM API 配置、角色实时预览）
+    headerEl = customHeader.headerEl;
+    headerEl.classList.add("st-chatu8-section-header", "st-chatu8-custom-section-header");
+    customHeader.headingEl.classList.add("st-chatu8-section-title");
+
+    const extraChildren = Array.from(headerEl.children).filter(
+      (child) => child !== customHeader.headingEl
+    );
+    const rightBox = document.createElement("div");
+    rightBox.className = "st-chatu8-section-header-right";
+    for (const extra of extraChildren) {
+      rightBox.appendChild(extra);
     }
-    return controls;
+    if (moveControls) rightBox.appendChild(moveControls.group);
+    rightBox.appendChild(createToggleSpan());
+    headerEl.appendChild(rightBox);
+
+    wrapRemainingChildrenIntoBody(sectionEl, headerEl);
+  } else if (directHeading) {
+    // 4) 普通带直接 <h3> / <h4> 的设置模块
+    headerEl = document.createElement("div");
+    headerEl.className = `st-chatu8-section-header ${
+      directHeading.tagName === "H4" ? "is-sub-heading" : ""
+    }`;
+    directHeading.classList.add("st-chatu8-section-title");
+    headerEl.appendChild(directHeading);
+
+    const rightBox = document.createElement("div");
+    rightBox.className = "st-chatu8-section-header-right";
+    if (moveControls) rightBox.appendChild(moveControls.group);
+    rightBox.appendChild(createToggleSpan());
+    headerEl.appendChild(rightBox);
+
+    sectionEl.insertBefore(headerEl, sectionEl.firstChild);
+    wrapRemainingChildrenIntoBody(sectionEl, headerEl);
+  } else {
+    // 5) 无标题模块（如正/负面质量预设、世界书选择）
+    headerEl = document.createElement("div");
+    headerEl.className = "st-chatu8-section-header st-chatu8-compact-section-header";
+    const titleEl = document.createElement("h4");
+    titleEl.className = "st-chatu8-section-title st-chatu8-module-compact-title";
+    titleEl.textContent = inferCompactSectionLabel(sectionEl);
+    headerEl.appendChild(titleEl);
+
+    const rightBox = document.createElement("div");
+    rightBox.className = "st-chatu8-section-header-right";
+    if (moveControls) rightBox.appendChild(moveControls.group);
+    rightBox.appendChild(createToggleSpan());
+    headerEl.appendChild(rightBox);
+
+    sectionEl.insertBefore(headerEl, sectionEl.firstChild);
+    wrapRemainingChildrenIntoBody(sectionEl, headerEl);
   }
 
-  // 3) 首个直接子元素为 h3 / h4 的普通设置模块
-  const directHeading = findDirectHeading(sectionEl);
-  if (directHeading) {
-    const bar = document.createElement("div");
-    bar.className = `st-chatu8-module-order-bar ${directHeading.tagName === "H4" ? "is-sub-heading" : ""}`;
-    sectionEl.insertBefore(bar, directHeading);
-    bar.appendChild(directHeading);
-    bar.appendChild(controls.group);
-    return controls;
+  sectionEl.classList.add("st-chatu8-collapsible-section", "st-chatu8-auto-collapsible");
+
+  const finalCollapseId = sectionEl.getAttribute("data-section-id") || collapseId;
+  if (finalCollapseId) {
+    sectionEl.setAttribute("data-section-id", finalCollapseId);
+    if (typeof window !== "undefined" && typeof window.$ === "function") {
+      try {
+        window.$(sectionEl).data("section-id", finalCollapseId);
+      } catch {
+        // 忽略 jQuery 异常
+      }
+    }
+    const shouldCollapse = readSectionCollapsedPreference(finalCollapseId, false);
+    sectionEl.classList.toggle("is-collapsed", shouldCollapse);
   }
 
-  // 4) 无标题模块（如正/负面质量预设）
-  const compactBar = document.createElement("div");
-  compactBar.className = "st-chatu8-module-order-bar is-compact";
-  const labelSpan = document.createElement("span");
-  labelSpan.className = "st-chatu8-module-compact-title";
-  labelSpan.textContent = inferCompactSectionLabel(sectionEl);
-  compactBar.appendChild(labelSpan);
-  compactBar.appendChild(controls.group);
-  sectionEl.insertBefore(compactBar, sectionEl.firstChild);
-  return controls;
+  return moveControls;
 }
 
-function discoverReorderableContainers(modalEl) {
+function discoverSectionContainers(modalEl) {
   const contentEl = modalEl.querySelector(".st-chatu8-content");
   if (!contentEl) return [];
 
@@ -387,20 +531,26 @@ function discoverReorderableContainers(modalEl) {
 
     // 1) 子标签页容器（如角色管理、资料库）
     const subTabs = Array.from(tabEl.querySelectorAll(".st-chatu8-sub-tab-content"));
-    let addedSubTab = false;
     subTabs.forEach((subEl, subIdx) => {
       const sections = getDirectSections(subEl);
-      if (sections.length >= 2) {
+      if (sections.length >= 1) {
         const subKey = subEl.id || `sub_${subIdx}`;
-        found.push({ containerKey: `${tabId}:${subKey}`, containerEl: subEl });
-        addedSubTab = true;
+        found.push({
+          containerKey: `${tabId}:${subKey}`,
+          containerEl: subEl,
+          reorderable: sections.length >= 2,
+        });
       }
     });
 
-    // 2) 直接挂载在 tabEl 下的 section（如 banana.html）
+    // 2) 直接挂载在 tabEl 下的 section（如 banana.html、send_data.html）
     const directTabSections = getDirectSections(tabEl);
-    if (directTabSections.length >= 2) {
-      found.push({ containerKey: tabId, containerEl: tabEl });
+    if (directTabSections.length >= 1) {
+      found.push({
+        containerKey: tabId,
+        containerEl: tabEl,
+        reorderable: directTabSections.length >= 2,
+      });
       continue;
     }
 
@@ -409,21 +559,22 @@ function discoverReorderableContainers(modalEl) {
       (child) => child.nodeType === 1 && !child.classList.contains("st-chatu8-sub-tab-content")
     );
     for (const wrapper of wrappers) {
-      if (getDirectSections(wrapper).length >= 2) {
-        found.push({ containerKey: tabId, containerEl: wrapper });
+      const sections = getDirectSections(wrapper);
+      if (sections.length >= 1) {
+        found.push({
+          containerKey: tabId,
+          containerEl: wrapper,
+          reorderable: sections.length >= 2,
+        });
         break;
       }
-    }
-
-    if (!addedSubTab) {
-      // 无可排序容器，忽略（如单卡片标签页 fab / theme / image-cache）
     }
   }
 
   return found;
 }
 
-function createContainerController(containerKey, containerEl) {
+function createContainerController(containerKey, containerEl, reorderable) {
   const initialSections = getDirectSections(containerEl);
   const keyCounts = new Map();
   const keyToSection = new Map();
@@ -441,6 +592,23 @@ function createContainerController(containerKey, containerEl) {
     defaultOrder.push(key);
     keyToSection.set(key, sec);
   });
+
+  // 仅包含 1 个模块的标签页（如悬浮球、主题设置、图片缓存、发送数据）：仅升级为可折叠，不添加排序条
+  if (!reorderable) {
+    for (const key of defaultOrder) {
+      const sec = keyToSection.get(key);
+      enhanceSectionCollapsibleAndOrder(sec, {
+        collapseId: buildAutoCollapseId(containerKey, key),
+        onMove: null,
+      });
+    }
+    return {
+      containerKey,
+      defaultOrder,
+      syncFromPreference: () => {},
+      updateButtonStates: () => {},
+    };
+  }
 
   // 底部「恢复本页默认顺序」条（仅当排序与默认不同时显示）
   let resetBar = containerEl.querySelector(":scope > .st-chatu8-order-reset-bar");
@@ -482,7 +650,6 @@ function createContainerController(containerKey, containerEl) {
     const currentOrder = getCurrentOrder();
     const customized = isOrderCustomized(defaultOrder, currentOrder);
     resetBar.style.display = customized ? "flex" : "none";
-    // 保证重置条始终在最底部
     if (customized && containerEl.lastElementChild !== resetBar) {
       containerEl.appendChild(resetBar);
     }
@@ -538,11 +705,16 @@ function createContainerController(containerKey, containerEl) {
     layoutCtx.saveSettings?.();
   };
 
-  // 为每个模块挂载 ↑ ↓ 控件
+  // 为每个模块统一启用可折叠 + ↑ ↓ 位移控件
   for (const key of defaultOrder) {
     const sec = keyToSection.get(key);
-    const controls = attachMoveControlsToSection(sec, (dir) => moveSection(key, dir));
-    keyToControls.set(key, controls);
+    const controls = enhanceSectionCollapsibleAndOrder(sec, {
+      collapseId: buildAutoCollapseId(containerKey, key),
+      onMove: (dir) => moveSection(key, dir),
+    });
+    if (controls) {
+      keyToControls.set(key, controls);
+    }
   }
 
   // 绑定恢复默认顺序按钮
@@ -589,6 +761,31 @@ function createContainerController(containerKey, containerEl) {
     syncFromPreference,
     updateButtonStates,
   };
+}
+
+// -------------------- 独立预览环境折叠点击兜底（无 jQuery 时启用） --------------------
+
+function bindFallbackCollapseHandlerIfNoJquery(modalEl) {
+  if (typeof window !== "undefined" && typeof window.$ === "function") {
+    // 酒馆环境中 index.js 的 initCollapsibleSections 已绑定 $(document).on("click.chatu8Collapsible", ...)
+    return;
+  }
+  if (modalEl.dataset.chatu8FallbackCollapseBound) return;
+  modalEl.dataset.chatu8FallbackCollapseBound = "1";
+
+  modalEl.addEventListener("click", (e) => {
+    const header = e.target.closest(".st-chatu8-collapsible-section > .st-chatu8-section-header");
+    if (!header) return;
+    if (e.target.closest("button, select, input, a, .st-chatu8-preset-box-wrapper")) return;
+    const sec = header.closest(".st-chatu8-collapsible-section");
+    if (!sec) return;
+    const nextCollapsed = !sec.classList.contains("is-collapsed");
+    sec.classList.toggle("is-collapsed", nextCollapsed);
+    const sid = sec.getAttribute("data-section-id");
+    if (sid) {
+      writeSectionCollapsedPreference(sid, nextCollapsed);
+    }
+  });
 }
 
 // -------------------- 全屏窗口控制 --------------------
@@ -678,11 +875,14 @@ export function initWindowLayout(settingsModalOrEl, options = {}) {
   const initialFullscreen = readFullscreenPreference(layoutCtx.getSettings?.());
   applyFullscreenUI(initialFullscreen);
 
-  // 2. 初始化各标签页模块排序控制器
-  const containers = discoverReorderableContainers(modalEl);
-  layoutCtx.controllers = containers.map(({ containerKey, containerEl }) =>
-    createContainerController(containerKey, containerEl)
+  // 2. 初始化各标签页模块折叠 + 排序控制器
+  const containers = discoverSectionContainers(modalEl);
+  layoutCtx.controllers = containers.map(({ containerKey, containerEl, reorderable }) =>
+    createContainerController(containerKey, containerEl, reorderable)
   );
+
+  // 3. 非 jQuery 环境兜底折叠点击事件
+  bindFallbackCollapseHandlerIfNoJquery(modalEl);
 
   // 切换标签页时刷新可见模块的 ↑ ↓ 禁用状态
   if (!modalEl.dataset.chatu8LayoutTabBound) {
